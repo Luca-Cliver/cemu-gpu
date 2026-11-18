@@ -37,17 +37,54 @@ case "$expected_profile" in
     *) echo 'Unsupported CEMU_FLEXGEN_DEVICE_PROFILE.' >&2; exit 1 ;;
 esac
 maximum=$((1024 + CEMU_FLEXGEN_DECODE_STEPS))
+# 待 main 确认全链路测试后再默认启用 fragment；联调可显式选择。
+export CEMU_FDM_KV_PROTOCOL=${CEMU_FDM_KV_PROTOCOL:-legacy}
+case "$CEMU_FDM_KV_PROTOCOL" in
+    fragment|legacy) ;;
+    *) echo 'CEMU_FDM_KV_PROTOCOL must be fragment or legacy' >&2; exit 1 ;;
+esac
+export CEMU_FDM_FRAGMENT_BYTES=${CEMU_FDM_FRAGMENT_BYTES:-1310720}
+if [[ "$CEMU_FDM_KV_PROTOCOL" == fragment ]] && {
+    [[ ! "$CEMU_FDM_FRAGMENT_BYTES" =~ ^[1-9][0-9]*$ ]] ||
+    (( CEMU_FDM_FRAGMENT_BYTES < 4608 || CEMU_FDM_FRAGMENT_BYTES % 512 != 0 ));
+}; then
+    echo 'CEMU_FDM_FRAGMENT_BYTES must be 512-byte aligned and >= 4608' >&2; exit 1
+fi
+export CEMU_FDM_IO_MODE=${CEMU_FDM_IO_MODE:-sync}
+case "$CEMU_FDM_IO_MODE" in
+    sync) export CEMU_IO_BACKEND=${CEMU_IO_BACKEND:-ioctl} ;;
+    async)
+        export CEMU_IO_BACKEND=uring
+        if [[ "$CEMU_FDM_KV_PROTOCOL" == legacy ]]; then
+            export CEMU_FLEXGEN_FDM_INPUT_SLOTS=2
+        fi
+        ;;
+    *) echo 'CEMU_FDM_IO_MODE must be sync or async' >&2; exit 1 ;;
+esac
 export CEMU_FLEXGEN_FDM_INPUT_SLOTS=${CEMU_FLEXGEN_FDM_INPUT_SLOTS:-0}
 case "$CEMU_FLEXGEN_FDM_INPUT_SLOTS" in
     0|1|2) ;;
     *) echo 'CEMU_FLEXGEN_FDM_INPUT_SLOTS must be 0, 1 or 2.' >&2; exit 1 ;;
 esac
+if [[ "$CEMU_FDM_KV_PROTOCOL" == fragment && "$CEMU_FLEXGEN_FDM_INPUT_SLOTS" == 0 ]]; then
+    export CEMU_FLEXGEN_FDM_INPUT_SLOTS=2
+fi
 export CEMU_FLEXGEN_FDM_INPUT_BYTES=$((512 + 2 * CEMU_FLEXGEN_MICROBATCH_SIZE * 40 * maximum * 128 * 2))
 extra_input_bytes=0
 if [[ "$CEMU_FLEXGEN_FDM_INPUT_SLOTS" == 2 ]]; then
-    extra_input_bytes=$(((CEMU_FLEXGEN_FDM_INPUT_BYTES + 4095) / 4096 * 4096))
+    slot_bytes=$CEMU_FLEXGEN_FDM_INPUT_BYTES
+    if [[ "$CEMU_FDM_KV_PROTOCOL" == fragment ]]; then
+        slot_bytes=$CEMU_FDM_FRAGMENT_BYTES
+    fi
+    extra_input_bytes=$(((slot_bytes + 4095) / 4096 * 4096))
 fi
 export CEMU_FLEXGEN_FDM_DATA_BYTES=$((8589934592 + extra_input_bytes))
+export CEMU_FLEXGEN_FDM_META_BYTES=134217728
+if [[ "$CEMU_FDM_IO_MODE" == async || "$CEMU_FDM_KV_PROTOCOL" == fragment ]]; then
+    # fragment 同步也使用全长窗口；槽池不再按原整层包扩容。
+    export CEMU_FLEXGEN_FDM_DATA_BYTES=$((12 * 1024 * 1024 * 1024 + extra_input_bytes))
+    export CEMU_FLEXGEN_FDM_META_BYTES=$((256 * 1024 * 1024))
+fi
 stack_trace=${CEMU_FLEXGEN_STACK_TRACE:-0}
 case "$stack_trace" in
     0|1) ;;
@@ -82,7 +119,7 @@ if [[ -n $(find /mnt/fdm0 -mindepth 1 -maxdepth 1 -print -quit) ]]; then
     echo 'FDM is not empty. Finish the previous job and drain/close it; this script will not delete files.' >&2
     exit 1
 fi
-if [[ "$stack_trace" == 1 ]]; then
+if [[ "$stack_trace" == 1 && "$CEMU_FDM_IO_MODE" == sync ]]; then
     # Fail before loading weights or creating device KV state.
     mountpoint -q /sys/kernel/tracing || mount -t tracefs tracefs /sys/kernel/tracing
     for event in syscalls/sys_enter_pwrite64 syscalls/sys_exit_pwrite64 syscalls/sys_enter_pread64 syscalls/sys_exit_pread64 syscalls/sys_enter_ioctl syscalls/sys_exit_ioctl fdmfs/fdmfs_rw_begin fdmfs/fdmfs_rw_end iomap/iomap_dio_rw_begin iomap/iomap_dio_complete nvme/nvme_cemu_io nvme/nvme_complete_rq; do
@@ -110,7 +147,6 @@ else
     make instattention INSTATTENTION_BUILD_DIR=/root/native-opt-client
     export PYTHONPATH="/root/native-opt-client:$PWD/instattention/python:$PWD/instattention${PYTHONPATH:+:$PYTHONPATH}"
 fi
-export CEMU_IO_BACKEND=ioctl
 unset CEMU_PWRITE_PACKET_TRACE
 clock=/sys/devices/system/clocksource/clocksource0/current_clocksource
 echo hpet > "$clock"
@@ -130,7 +166,7 @@ finally:
     transport.close()
 assert torch.cuda.is_available(), "Guest CUDA unavailable"
 space = os.statvfs('/mnt/fdm0')
-required = int(os.environ['CEMU_FLEXGEN_FDM_DATA_BYTES']) + 128 * 1024**2 + grouped_attention_reserve_bytes(
+required = int(os.environ['CEMU_FLEXGEN_FDM_DATA_BYTES']) + int(os.environ['CEMU_FLEXGEN_FDM_META_BYTES']) + grouped_attention_reserve_bytes(
     attention_slots=2, batch_size=int(os.environ['CEMU_FLEXGEN_MICROBATCH_SIZE']), query_heads=40, kv_heads=40,
     head_dim=128, element_bytes=2, max_seq_len=1024 + int(os.environ['CEMU_FLEXGEN_DECODE_STEPS']),
     top_r=16, compression_ratio=8)
@@ -160,9 +196,14 @@ printf 'batch=%s\nmicrobatch=%s\nmicrobatches=%s\nprompt=1024\ndecode_steps=%s\n
     "$CEMU_FLEXGEN_DECODE_STEPS" "$((CEMU_FLEXGEN_DECODE_STEPS + 1))" \
     > "$run/workload-settings.txt"
 printf 'stack_trace=%s\n' "$stack_trace" >> "$run/workload-settings.txt"
+printf 'fdm_io_mode=%s\nio_backend=%s\nasync_max_inflight=%s\n' \
+    "$CEMU_FDM_IO_MODE" "$CEMU_IO_BACKEND" "${CEMU_FDM_MAX_INFLIGHT:-2}" >> "$run/workload-settings.txt"
+printf 'fdm_kv_protocol=%s\nfdm_fragment_bytes=%s\n' \
+    "$CEMU_FDM_KV_PROTOCOL" "$CEMU_FDM_FRAGMENT_BYTES" >> "$run/workload-settings.txt"
 printf 'fdm_input_slots=%s\nfdm_input_bytes=%s\nfdm_data_bytes=%s\n' \
     "$CEMU_FLEXGEN_FDM_INPUT_SLOTS" "$CEMU_FLEXGEN_FDM_INPUT_BYTES" \
     "$CEMU_FLEXGEN_FDM_DATA_BYTES" >> "$run/workload-settings.txt"
+printf 'fdm_meta_bytes=%s\n' "$CEMU_FLEXGEN_FDM_META_BYTES" >> "$run/workload-settings.txt"
 cp -- instattention/experiments/configs/opt13b_sparf_1csd.json "$run/runtime.json"
 ratio=${1:-}
 if [[ -n "$ratio" ]]; then
@@ -193,14 +234,21 @@ if [[ -n ${CEMU_FLEXGEN_REFERENCE_RESULT:-} ]]; then
     reference_args=(--reference-result "$CEMU_FLEXGEN_REFERENCE_RESULT")
 fi
 trace_command=()
-if [[ "$stack_trace" == 1 ]]; then
+if [[ "$stack_trace" == 1 && "$CEMU_FDM_IO_MODE" == sync ]]; then
     trace_command=(python3 -u instattention/experiments/pwrite_stack_trace.py record --output "$run/trace" --)
+fi
+if [[ "$CEMU_FDM_IO_MODE" == async && "$stack_trace" == 1 ]]; then
+    export CEMU_URING_TRACE="$run/uring"
+    export CEMU_PWRITE_PACKET_TRACE="$run/application-packets.jsonl"
+else
+    unset CEMU_URING_TRACE
+    unset CEMU_PWRITE_PACKET_TRACE
 fi
 "${trace_command[@]}" python3 -u instattention/python/flexgen_cemu.py \
     --model-dir /root/models/OPT-13B --weights-dir /root/models/flexgen-weights \
     --storage fdm --batch-size "$CEMU_FLEXGEN_BATCH_SIZE" --gpu-batch-size "$CEMU_FLEXGEN_MICROBATCH_SIZE" \
     --prompt-length 1024 --decode-steps "$CEMU_FLEXGEN_DECODE_STEPS" --attention-slots 2 \
-    --fdm-meta-bytes 134217728 --fdm-data-bytes "$CEMU_FLEXGEN_FDM_DATA_BYTES" \
+    --fdm-meta-bytes "$CEMU_FLEXGEN_FDM_META_BYTES" --fdm-data-bytes "$CEMU_FLEXGEN_FDM_DATA_BYTES" \
     --fdm-input-slots "$CEMU_FLEXGEN_FDM_INPUT_SLOTS" --fdm-input-bytes "$CEMU_FLEXGEN_FDM_INPUT_BYTES" \
     --csd-target cuda --program "$program" --aggregate-program "$aggregate" \
     --runtime-config "$run/runtime.json" --softmax-ratio-file "$run/softmax.json" \
@@ -210,8 +258,20 @@ fi
 printf '[flexgen-clock] final=%s\n' "$(cat "$clock")" | tee -a "$run/run.log"
 test "$(cat "$clock")" = hpet
 cp -- /root/cemu-logs/device-timeline.jsonl "$run/device-timeline.jsonl"
-if [[ "$stack_trace" == 1 ]]; then
+if [[ "$stack_trace" == 1 && "$CEMU_FDM_IO_MODE" == sync ]]; then
     cp -- /root/cemu-logs/fdm-io-device.jsonl "$run/fdm-io-device.jsonl"
+fi
+if [[ -n $(sed -n 's/^fdm_slot_trace=//p' "$settings") ]]; then
+    cp -- /root/cemu-logs/fdm-slots.jsonl "$run/fdm-slots.jsonl"
+fi
+if [[ "$CEMU_FDM_KV_PROTOCOL" == fragment ]]; then
+    if [[ -f "$run/fdm-slots.jsonl" ]]; then
+        python3 instattention/experiments/analyze_fdm_fragments.py "$run/fdm-slots.jsonl" \
+            --output "$run/fragment-summary.json" --latest-session --require-complete | tee "$run/fragment-analysis.txt"
+    fi
+    echo '[fragment] Command-scoped slot analysis; application packet IDs are not device command IDs. Legacy syscall attribution skipped.'
+fi
+if [[ "$stack_trace" == 1 && "$CEMU_FDM_IO_MODE" == sync && "$CEMU_FDM_KV_PROTOCOL" == legacy ]]; then
     python3 instattention/experiments/pwrite_stack_trace.py analyze "$run/trace" \
         --device "$run/fdm-io-device.jsonl" --account-device --decode-stack \
         --attention-device "$run/device-timeline.jsonl" --output "$run/pwrite-stack-summary.json" \
@@ -231,6 +291,20 @@ PYAGG
         python3 instattention/experiments/aggregate_decode_trace.py "$run/fdm-io-device.jsonl" \
             --require-probe --output "$run/aggregate-decode-split.json" \
             2>&1 | tee "$run/aggregate-decode-split.txt"
+    fi
+fi
+if [[ "$CEMU_FDM_IO_MODE" == async ]]; then
+    if [[ -f /root/cemu-logs/fdm-io-device.jsonl ]]; then
+        cp -- /root/cemu-logs/fdm-io-device.jsonl "$run/fdm-io-device.jsonl"
+    fi
+    echo '[async-io] Submission timing is not syscall completion latency; raw traces retained, synchronous pwrite attribution skipped.'
+    if [[ "$stack_trace" == 1 ]]; then
+        phase_args=()
+        if [[ -f "$run/trace/phase-intervals.json" ]]; then
+            phase_args=(--phases "$run/trace/phase-intervals.json")
+        fi
+        python3 instattention/experiments/analyze_uring_trace.py "$run"/uring.*.jsonl \
+            "${phase_args[@]}" --output "$run/uring-summary.json" | tee "$run/uring-analysis.txt"
     fi
 fi
 python3 instattention/experiments/analyze_sparf_autonomous.py \
@@ -263,9 +337,17 @@ pages_per_head = 2 * ((maximum + 15) // 16) + 16 * ((maximum + 255) // 256)
 assert result['attention_submissions'] == requests
 assert len(result['tokens']) == batch and all(len(tokens) == steps + 1 for tokens in result['tokens'])
 append_requests = 40 * (steps + 1) * (batch // microbatch)
-assert stats['client_append_commands'] == stats['append_commands'] == append_requests, (
+assert stats['protocol'] == os.environ['CEMU_FDM_KV_PROTOCOL']
+assert stats['client_append_commands'] == append_requests, (
     f"Expected {append_requests} layer/microbatch append packets, "
     f"client={stats['client_append_commands']}, device={stats['append_commands']}")
+if stats['protocol'] == 'fragment':
+    assert stats['device_append_command_unit'] == 'fragment'
+    assert stats['device_fragment_commands'] == stats['append_commands'] > 0
+else:
+    assert stats['append_commands'] == append_requests
+print(f"protocol={stats['protocol']}; application APPEND packets={stats['client_append_commands']}; "
+      f"device APPEND commands={stats['append_commands']}; fragments={stats['device_fragment_commands']}")
 assert stats['client_appended_head_tokens'] == 1600 * maximum * batch
 assert stats['write_bytes'] == pages_per_head * 1600 * batch * 4096
 assert stats['sealed'] == 1 and stats['failed'] == 0

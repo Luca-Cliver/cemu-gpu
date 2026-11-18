@@ -100,6 +100,9 @@ class CemuSparfDevice:
         )
         if self.ragged:
             sizes = sizes[:7] + (sizes[7] + layout.config.batch_size * 20,) + sizes[8:]
+        async_attention = bool(grouped_store is not None and getattr(grouped_store, "async_io", False))
+        if async_attention:
+            sizes = tuple(size + 512 if index in (0, 4) else size for index, size in enumerate(sizes))
         names = ("query", "channel_k", "selected_k", "selected_v", "value_mean",
                  "current_k", "current_v", "alpha", "probability", "output", "trace")
         if self.staged:
@@ -113,6 +116,7 @@ class CemuSparfDevice:
             control_path=control_path, namespace_path=namespace_path,
             cuda_target=cuda_target, replace_existing=True,
             profiler=profiler, profile_range_names=dict(enumerate(names)),
+            async_attention=async_attention,
         )
         self._device = None
         self._maps = None

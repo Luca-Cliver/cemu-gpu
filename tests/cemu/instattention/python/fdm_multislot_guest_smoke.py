@@ -22,7 +22,7 @@ def must_reject(function, expected):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Guest synchronous tagged-pwrite smoke; requires poll device and new kernel")
+    parser = argparse.ArgumentParser(description="Guest KV input smoke; selectable legacy/fragment and sync/async, requires poll device and matching kernel")
     parser.add_argument("--fdm-directory", default="/mnt/fdm0")
     parser.add_argument("--control", default="/dev/nvme0c3")
     parser.add_argument("--namespace", default="/dev/ng0n3")
@@ -57,8 +57,14 @@ def main():
             raise AssertionError(stats)
         if stats["staged_pages"] or stats["inflight_blocks"]:
             raise AssertionError(stats)
+        if stats["client_append_commands"] != 17 or stats["client_appended_head_tokens"] != 3104:
+            raise AssertionError(stats)
+        if store.protocol == "fragment" and store.slot_bytes < 512 + keys.nbytes * 2:
+            if stats["device_fragment_commands"] <= stats["client_append_commands"]:
+                raise AssertionError("prefill was not split into command payload fragments")
         store.close()
-        print("[fdm-slots] PASS: pinned files, tagged synchronous pwrite, reuse and drain; " + json.dumps(stats), flush=True)
+        print(f"[fdm-slots] PASS: protocol={store.protocol}, mode={'async' if store.async_io else 'sync'}; "
+              "pinned files, input reuse and final drain; " + json.dumps(stats), flush=True)
     except BaseException:
         print(f"[fdm-slots] FAILED; retained files for diagnosis: {directory}", flush=True)
         raise

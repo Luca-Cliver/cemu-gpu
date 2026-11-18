@@ -5,6 +5,7 @@
 #include "memory.h"
 #include "hw/femu/fdm_kv_binding.h"
 #include "hw/femu/fdm_kv_receive.h"
+#include "hw/femu/fdm_attention_io.h"
 
 static inline uint16_t check_param(NvmeNamespace *ns, uint64_t sb, uint32_t len, const char *func)
 {
@@ -113,6 +114,9 @@ static uint16_t memory_write(NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
                            ((uint64_t)le32_to_cpu(write->rsvd13[1]) << 32);
     uint64_t packet_bytes = le32_to_cpu(write->rsvd13[2]);
     uint8_t *destination = backend_addr(ns->backend, sb);
+    bool attention_input = false;
+    ret = fdm_attention_io_write(ns, req, sb, wl, &attention_input);
+    if (attention_input) goto out;
     ret = fdm_kv_write_check(binding, sb, wl, &input);
     if (ret) {
         goto out;
@@ -223,7 +227,8 @@ static uint16_t memory_fill(NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
 
     MemoryNamespace *memory = ns->private;
     bool protected = memory_access_lock(memory, sb, fl);
-    if (fdm_kv_range_overlaps(memory->fdm_kv_binding, sb, fl)) {
+    if (fdm_kv_range_overlaps(memory->fdm_kv_binding, sb, fl) ||
+        fdm_attention_io_overlaps(memory, sb, fl)) {
         memory_access_unlock(memory, protected);
         return NVME_INVALID_FIELD | NVME_DNR;
     }

@@ -25,6 +25,7 @@ typedef struct MemoryRangeSet {
     long long *mr_len;
     int in_use;
     struct FDMKV_Binding *fdm_kv_binding;
+    struct FdmAttentionIo *attention_io;
     pthread_spinlock_t lock;
 } MemoryRangeSet;
 

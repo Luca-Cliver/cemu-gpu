@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -57,6 +58,12 @@ class VllmSessionCleanupTest(unittest.TestCase):
         self.assertEqual(self.store.drain.call_count, 2)
         self.assertEqual(self.store.__exit__.call_count, 2)
         self.assertEqual(self.device.__exit__.call_count, 2)
+
+    def test_async_session_requests_two_input_slots(self):
+        with patch.dict(os.environ, CEMU_FDM_IO_MODE="async", CEMU_IO_BACKEND="uring"):
+            session = self.session().open()
+        self.assertEqual(self.store_factory.call_args.kwargs["input_slots"], 2)
+        session.close()
 
     def test_existing_directory_is_not_claimed(self):
         self.directory.mkdir()

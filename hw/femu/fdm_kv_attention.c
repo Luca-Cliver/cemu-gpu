@@ -32,7 +32,8 @@ static bool attention_ready(const FDMKV_Attention_t *attention)
         uint32_t valid_tokens = attention->rows ? attention->rows[b].valid_tokens : attention->header.valid_tokens;
         for (uint32_t head = 0; head < attention->header.num_kv_heads; head++) {
             FDMKV_HeadState_t *state = &buffer->head_states[head_index(buffer, batch, attention->header.layer, head)];
-            if (state->accepted != valid_tokens || state->readers == UINT32_MAX) {
+            if (state->accepted < valid_tokens || state->readers == UINT32_MAX ||
+                (!attention->binding->fragment_progress && state->accepted != valid_tokens)) {
                 return false;
             }
         }
@@ -76,10 +77,21 @@ bool fdm_kv_attention_publish_locked(FDMKV_Binding_t *binding)
 bool fdm_kv_attention_wait(FDMKV_Attention_t *attention)
 {
     FDMKV_Binding_t *binding = attention->binding;
+    int64_t deadline = g_get_monotonic_time() + 30000000;
     g_mutex_lock(attention_lock(binding));
     while (!attention->ready && !binding->buffer->failed && !binding->aggregate_stop &&
            !qatomic_read(&binding->nvm_ns->ctrl->native_stop)) {
-        g_cond_wait(&binding->aggregate_wake, attention_lock(binding));
+        if (binding->ingress || binding->fragment_progress) {
+            /* 上游 DMA/提交失败也必须结束等待，不能让永不到达的包挂死 EXEC/reset。 */
+            if (!g_cond_wait_until(&binding->aggregate_wake, attention_lock(binding), deadline)) {
+                binding->buffer->failed = 1;
+                backend_cuda_mark_host_dirty(binding->fdm_ns->backend, binding->buffer, binding->buffer->meta_bytes);
+                g_cond_broadcast(&binding->aggregate_wake);
+                break;
+            }
+        } else {
+            g_cond_wait(&binding->aggregate_wake, attention_lock(binding));
+        }
     }
     bool ready = attention->ready && !binding->buffer->failed && !binding->aggregate_stop &&
                  !qatomic_read(&binding->nvm_ns->ctrl->native_stop);
@@ -239,7 +251,8 @@ bool fdm_kv_attention_open(FemuCtrl *ctrl,
         if (slots && !g_hash_table_add(slots, GUINT_TO_POINTER(batch))) goto done;
         for (uint32_t head = 0; head < geometry->heads; head++) {
             FDMKV_HeadState_t *state = &buffer->head_states[head_index(buffer, batch, header->layer, head)];
-            if (state->accepted > valid_tokens || state->readers == UINT32_MAX) {
+            if ((!binding->fragment_progress && state->accepted > valid_tokens) ||
+                state->readers == UINT32_MAX) {
                 goto done;
             }
             if (!binding->slot_tasks && state->accepted < valid_tokens) {
@@ -256,7 +269,9 @@ bool fdm_kv_attention_open(FemuCtrl *ctrl,
             }
         }
     }
-    if (binding->slot_tasks && !queued_snapshot_valid(buffer, header, rows, wire->batch_first)) {
+    /* 异步 EXEC 可以先于 KV DMA 到达，依赖按流的 accepted 发布。 */
+    if (binding->slot_tasks && !binding->ingress && !binding->fragment_progress &&
+        !queued_snapshot_valid(buffer, header, rows, wire->batch_first)) {
         goto done;
     }
     if (rows) attention->rows = g_memdup2(rows, header->batch_size * sizeof(*rows));

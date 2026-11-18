@@ -23,6 +23,7 @@ enum SparfWait {
 };
 
 typedef struct SparfAutonomous {
+    struct FdmAttentionIo *input_io;
     SparfGroupSession *group_session;
     CemuSparfStorageRead storage_read;
     void *storage_opaque;

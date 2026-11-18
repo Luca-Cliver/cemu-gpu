@@ -500,6 +500,7 @@ class FdmCsdPipelineTest(unittest.TestCase):
                 '    return original_aggregate(args);\n}\n')
             subprocess.run(["cc", "-shared", "-fPIC", "-O2", str(source),
                             str(ROOT / "hw/femu/fdm_kv_layout.c"),
+                            str(ROOT / "hw/femu/fdm_kv_fragment.c"),
                             "-o", str(Path(directory) / "aggregate.so")], check=True)
             store.open()
             keys = np.ones((1, 1, 128), dtype=np.float16)
@@ -972,7 +973,8 @@ class FdmCsdPipelineTest(unittest.TestCase):
         aggregate = Path(directory) / "aggregate.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-O2",
             str(ROOT / "tests/cemu/kernel/fdm_kv_aggregate.c"),
-            str(ROOT / "hw/femu/fdm_kv_layout.c"), "-o", str(aggregate)], check=True)
+            str(ROOT / "hw/femu/fdm_kv_layout.c"),
+            str(ROOT / "hw/femu/fdm_kv_fragment.c"), "-o", str(aggregate)], check=True)
         test = self
         offsets = []
         slot_count = getattr(self, "input_slots", None)

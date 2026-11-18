@@ -912,6 +912,13 @@ typedef struct NvmeRequest {
     void                    (*internal_complete)(struct NvmeRequest *, bool cancelled);
     void                    *internal_owner;
     bool                    fdm_kv_pending;
+    uint64_t                fdm_ingress_transfer;
+    uint64_t                fdm_ingress_handle;
+    bool                    fdm_ingress_final;
+    uint32_t                fdm_fragment_slot;
+    bool                    fdm_fragment_received;
+    bool                    fdm_fragment_consumed;
+    QTAILQ_ENTRY(NvmeRequest) fdm_ingress_entry;
     FdmIoTrace              fdm_io_trace;
     struct NvmeSQueue       *sq;
     struct NvmeCQueue       *cq;
@@ -1018,6 +1025,7 @@ typedef struct NvmeCQueue {
     QTAILQ_HEAD(sq_list, NvmeSQueue) sq_list;
     QTAILQ_HEAD(cq_req_list, NvmeRequest) req_list;
     int32_t     virq;
+    bool        software_irq;
     MSIMessage  msg;
     uint64_t    db_addr;
     uint64_t    db_addr_hva;

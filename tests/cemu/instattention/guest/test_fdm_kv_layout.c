@@ -8,6 +8,58 @@
 #undef assert
 #include <assert.h>
 #include <dlfcn.h>
+#include <sys/mman.h>
+
+static void check_async_opt_capacity(uint64_t max_tokens, uint64_t input_bytes,
+                                     uint64_t expected_pages)
+{
+    uint64_t extra_input = (input_bytes + 4095) / 4096 * 4096;
+    uint64_t data_bytes = 12ULL * 1024 * 1024 * 1024 + extra_input;
+    uint64_t meta_bytes = 256ULL * 1024 * 1024;
+    uint8_t *data = mmap(NULL, data_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    uint8_t *meta = mmap(NULL, meta_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(data != MAP_FAILED && meta != MAP_FAILED);
+    FDMKV_DataSegment_t segments[4] = {0};
+    FDMKV_Reorder *reorder = NULL;
+    FDMKV_Buffer_t *buffer = NULL;
+    FDMKV_InitParams_t params = {
+        .identity = { .namespace_id = 1, .session_id = 1, .generation = 1 },
+        .geometry = { .batches = 8, .layers = 40, .heads = 40, .head_dim = 128,
+            .max_tokens = max_tokens, .channels_per_page = 8, .element_bytes = 2, .page_bytes = 4096 },
+        .meta_addr = meta, .meta_bytes = meta_bytes,
+        .data_addr = data, .data_bytes = UINT64_C(4294901760),
+        .data_segments = segments, .input_bytes = input_bytes, .input_slots = 2,
+        .nand_channels = 8, .block_pages = 256, .batch_pages = 256,
+        .reorder_window_tokens = max_tokens, .reorder = &reorder,
+    };
+    for (unsigned scenario = 0; scenario < 3; scenario++) {
+        uint64_t capacity = scenario ? data_bytes : 8ULL * 1024 * 1024 * 1024 + extra_input;
+        uint64_t offset = 0;
+        params.segment_count = 0;
+        while (offset < capacity) {
+            uint64_t bytes = MIN(capacity - offset, UINT64_C(4294901760));
+            segments[params.segment_count++] = (FDMKV_DataSegment_t){
+                .address = data + offset, .bytes = bytes,
+            };
+            offset += bytes;
+        }
+        params.meta_bytes = scenario == 1 ? 128ULL * 1024 * 1024 : meta_bytes;
+        assert(fdm_kv_buffer_init(&params, &buffer) == (scenario == 2));
+    }
+    assert(buffer->pool_pages == expected_pages);
+    assert(reorder && reorder->window_tokens == max_tokens);
+    assert(munmap(data, data_bytes) == 0);
+    assert(munmap(meta, meta_bytes) == 0);
+}
+
+static void test_async_opt_capacity(void)
+{
+    check_async_opt_capacity(1040, 85197312, 2688000);
+    check_async_opt_capacity(1041, 512 + 2ULL * 40 * 1041 * 128 * 2, 2713600);
+    puts("PASS: async OPT B8 FlexGen and vLLM require enlarged staging and metadata budgets");
+}
 
 static FDMKV_Geometry_t opt_geometry(void)
 {
@@ -1206,6 +1258,7 @@ int main(int argc, char **argv)
     test_partial_groups();
     test_invalid_layout();
     test_buffer_init();
+    test_async_opt_capacity();
     test_receive();
     puts("FDM KV layout/buffer/receive: initialization, out-of-order fragments, holes, duplicates, padding and READY without aggregation PASS");
     if (argc == 2) {

@@ -209,6 +209,9 @@ PYBIND11_MODULE(_cemu_client, module)
         .def_readwrite("size", &MemoryRange::size);
 
     py::class_<CemuClient>(module, "CemuClient")
+        .def("enable_async_attention", &CemuClient::enable_async_attention, py::call_guard<py::gil_scoped_release>())
+        .def("poll_writes", &CemuClient::poll_writes, py::call_guard<py::gil_scoped_release>())
+        .def("drain_writes", &CemuClient::drain_writes, py::call_guard<py::gil_scoped_release>())
         .def(py::init<std::string, std::string>(),
              py::arg("control_path") = "/dev/nvme0c3",
              py::arg("namespace_path") = "/dev/ng0n3")
@@ -227,12 +230,13 @@ PYBIND11_MODULE(_cemu_client, module)
         .def("release_memory_ranges", &CemuClient::release_memory_ranges,
              py::call_guard<py::gil_scoped_release>())
         .def("bind_fdm_kv_buffer",
-             [](CemuClient &client, const py::buffer &metadata) {
+             [](CemuClient &client, const py::buffer &metadata,
+                std::size_t write_bytes, std::uint32_t max_inflight) {
                  const py::buffer_info info = metadata.request();
                  const std::size_t size = contiguous_buffer_size(info);
                  py::gil_scoped_release release;
-                 client.bind_fdm_kv_buffer(info.ptr, size);
-             }, py::arg("metadata"))
+                 client.bind_fdm_kv_buffer(info.ptr, size, write_bytes, max_inflight);
+             }, py::arg("metadata"), py::arg("write_bytes") = 0, py::arg("max_inflight") = 0)
         .def("write_range",
              [](CemuClient &client, std::size_t range_index,
                 const py::buffer &buffer, std::uint64_t range_offset, bool profile) -> py::object {

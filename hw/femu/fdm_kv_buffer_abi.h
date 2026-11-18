@@ -16,8 +16,22 @@
 #define CEMU_FDM_KV_BIND_MAGIC 0x31424B46U
 #define CEMU_FDM_KV_BIND_VERSION 1U
 #define CEMU_FDM_KV_BIND_SLOTS_VERSION 2U
+#define CEMU_FDM_KV_BIND_IO_VERSION 3U
+#define CEMU_FDM_KV_BIND_FRAGMENT_VERSION 4U
 #define CEMU_FDM_KV_TRANSFER_PROTOCOL 1U
+#define CEMU_FDM_KV_TRANSFER_DESCRIPTOR_PROTOCOL 2U
+#define CEMU_FDM_KV_TRANSFER_FRAGMENT_PROTOCOL 3U
 #define CEMU_FDM_KV_BIND_SELECTOR 2U
+#define CEMU_FDM_KV_ADMISSION_MAGIC 0x31414B46U
+#define CEMU_FDM_KV_ADMISSION_VERSION 1U
+#define CEMU_FDM_KV_ADMISSION_BYTES 96U
+#define CEMU_FDM_KV_BIND_IO_BYTES 120U
+#define CEMU_FDM_KV_DESCRIPTOR_ADDR_CDW 2U
+
+enum FDMKVCompletionPolicy {
+    FDM_KV_COMPLETE_RECEIVED = 1,
+    FDM_KV_COMPLETE_CONSUMED = 2
+};
 
 #define CEMU_FDM_KV_PACKET_MAGIC 0x31564B46U
 #define CEMU_FDM_KV_PACKET_VERSION 1U
@@ -84,6 +98,50 @@ typedef struct FDMKV_BindSlotsParams {
     uint32_t input_slots;
     uint32_t transfer_protocol;
 } FDMKV_BindSlotsParams_t;
+
+typedef struct FDMKV_IoConfig {
+    uint32_t completion_policy;
+    uint32_t flags;
+    uint32_t max_inflight_packets;
+    uint32_t max_pending_commands;
+    uint32_t rescue_slots;
+    uint32_t descriptor_bytes;
+    uint64_t reorder_window_tokens;
+} FDMKV_IoConfig_t;
+
+typedef struct FDMKV_BindIoParams {
+    FDMKV_BindSlotsParams_t slots;
+    FDMKV_IoConfig_t io;
+} FDMKV_BindIoParams_t;
+
+/* 初始化描述，不是 NVMe I/O 命令字段；片段无包 ID、描述 DMA 或补洞槽。 */
+typedef struct FDMKV_BindFragmentParams {
+    FDMKV_BindSlotsParams_t slots;
+    uint32_t completion_policy;
+    uint32_t max_pending_commands;
+    uint64_t window_tokens;
+    uint64_t reserved[2];
+} FDMKV_BindFragmentParams_t;
+
+typedef struct FDMKV_AdmissionDescriptor {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t bytes;
+    uint32_t operation;
+    uint64_t session_id;
+    uint64_t generation;
+    uint64_t transfer_id;
+    uint64_t request_id;
+    uint64_t wire_bytes;
+    uint64_t token_first;
+    uint32_t batch;
+    uint32_t layer;
+    uint32_t head_first;
+    uint32_t head_count;
+    uint32_t token_count;
+    uint32_t batch_count;
+    uint64_t reserved;
+} FDMKV_AdmissionDescriptor_t;
 
 typedef struct FDMKV_Layout
 {
@@ -336,6 +394,21 @@ FDM_KV_STATIC_ASSERT(sizeof(FDMKV_BindParams_t) == 80,
                      "FDMKVBindParams ABI");
 FDM_KV_STATIC_ASSERT(sizeof(FDMKV_BindSlotsParams_t) == 88,
                      "FDMKVBindSlotsParams ABI");
+FDM_KV_STATIC_ASSERT(sizeof(FDMKV_IoConfig_t) == 32, "FDMKVIoConfig ABI");
+FDM_KV_STATIC_ASSERT(sizeof(FDMKV_BindIoParams_t) == CEMU_FDM_KV_BIND_IO_BYTES,
+                     "FDMKVBindIoParams ABI");
+FDM_KV_STATIC_ASSERT(sizeof(FDMKV_BindFragmentParams_t) == 120,
+                     "FDMKVBindFragmentParams ABI");
+FDM_KV_STATIC_ASSERT(offsetof(FDMKV_BindIoParams_t, io) == 88,
+                     "FDMKVBindIoParams io offset");
+FDM_KV_STATIC_ASSERT(sizeof(FDMKV_AdmissionDescriptor_t) == CEMU_FDM_KV_ADMISSION_BYTES,
+                     "FDMKVAdmissionDescriptor ABI");
+FDM_KV_STATIC_ASSERT(offsetof(FDMKV_AdmissionDescriptor_t, transfer_id) == 32,
+                     "FDMKVAdmissionDescriptor transfer offset");
+FDM_KV_STATIC_ASSERT(offsetof(FDMKV_AdmissionDescriptor_t, token_first) == 56,
+                     "FDMKVAdmissionDescriptor token offset");
+FDM_KV_STATIC_ASSERT(offsetof(FDMKV_AdmissionDescriptor_t, reserved) == 88,
+                     "FDMKVAdmissionDescriptor reserved offset");
 FDM_KV_STATIC_ASSERT(offsetof(FDMKV_BindParams_t, geometry) == 40,
                      "FDMKVBindParams geometry offset");
 FDM_KV_STATIC_ASSERT(sizeof(FDMKV_Layout_t) == 80,

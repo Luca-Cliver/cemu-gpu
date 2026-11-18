@@ -40,6 +40,11 @@ config=$repo/tests/cemu/instattention/experiments/configs/native_opt125m_smoke.j
 csd_target=${CEMU_NATIVE_CSD_TARGET:-cpu}
 timeline=${CEMU_NATIVE_TIMELINE:-0}
 io_trace=${CEMU_NATIVE_IO_TRACE:-0}
+slot_trace=${CEMU_NATIVE_SLOT_TRACE:-0}
+if [[ "$slot_trace" != 0 && "$slot_trace" != 1 ]]; then
+    echo 'CEMU_NATIVE_SLOT_TRACE must be 0 or 1.' >&2
+    exit 1
+fi
 aggregate_profile=${CEMU_FDM_AGGREGATE_PROFILE:-0}
 async_aggregate=${CEMU_FDM_ASYNC_AGGREGATE:-0}
 aggregate_mode=${CEMU_FDM_AGGREGATE_MODE:-notify}
@@ -277,6 +282,11 @@ cp -- "$config" "$directory/guest-logs/device-config.json"
 config=$directory/device-config.json
 timeline_path=
 io_trace_path=
+slot_trace_path=
+if [[ "$slot_trace" == 1 ]]; then
+    slot_trace_path=$directory/guest-logs/fdm-slots.jsonl
+    printf 'FDM input slot trace: %s\n' "$slot_trace_path"
+fi
 if [[ "$io_trace" == 1 ]]; then
     io_trace_path=$directory/guest-logs/fdm-io-device.jsonl
     printf 'FDM I/O device trace: %s\n' "$io_trace_path"
@@ -289,6 +299,7 @@ printf '%s\n' "csd_target=$csd_target" "program=$operator" "profile=$profile" \
     "timeline=$timeline_path" "fdm_io_trace=$io_trace_path" "aggregate_profile=$aggregate_profile" "fdm_async_aggregate=$async_aggregate" "read_diagnostics=$read_diagnostics" "device_init_order=$device_init_order" \
     "native_kv_placement=$kv_placement" \
     "fdm_aggregate_mode=$aggregate_mode" \
+    "fdm_slot_trace=$slot_trace_path" \
     "host_numa_policy=$CEMU_NATIVE_NUMA_POLICY" \
     "cuda_library_path=${CEMU_CUDA_LIBRARY_PATH:-}" \
     "${cuda_env[@]}" > "$directory/guest-logs/launch-settings.txt"
@@ -337,6 +348,7 @@ cd "$repo/tests/cemu"
 env "${cuda_env[@]}" CEMU_COMPUTE_LOG=progress CEMU_COMPUTE_LOG_INTERVAL=1000 \
     CEMU_FDM_IO_TRACE="$io_trace_path" CEMU_FDM_AGGREGATE_PROFILE="$aggregate_profile" CEMU_FDM_ASYNC_AGGREGATE="$async_aggregate" \
     CEMU_FDM_AGGREGATE_MODE="$aggregate_mode" \
+    CEMU_FDM_SLOT_TRACE="$slot_trace_path" \
     CEMU_SPARF_AUTONOMOUS_TIMELINE="$timeline_path" CEMU_SPARF_READ_DIAGNOSTICS="$read_diagnostics" \
     "${numa_prefix[@]}" "$qemu" -name "CEMU-native-$model-smoke" \
     -machine q35,accel=kvm -global q35-pcihost.pci-hole64-size=256G \

@@ -2,10 +2,67 @@
 #include "hw/femu/nvme.h"
 #include "hw/femu/csd/memory.h"
 #include "fdm_io_trace.h"
+#include "fdm_kv_binding.h"
 
 static GMutex trace_lock;
 static FILE *trace_file;
 static gsize trace_initialized;
+
+static GMutex slot_trace_lock;
+static FILE *slot_trace_file;
+static gsize slot_trace_initialized;
+
+bool fdm_slot_trace_enabled(void)
+{
+    if (g_once_init_enter(&slot_trace_initialized)) {
+        const char *path = getenv("CEMU_FDM_SLOT_TRACE");
+        if (path && *path) {
+            slot_trace_file = fopen(path, "ae");
+            if (!slot_trace_file) {
+                femu_err("cannot open FDM slot trace %s: %s\n", path, strerror(errno));
+            } else {
+                setvbuf(slot_trace_file, NULL, _IOLBF, 0);
+            }
+        }
+        g_once_init_leave(&slot_trace_initialized, 1);
+    }
+    return slot_trace_file != NULL;
+}
+
+void fdm_slot_trace_event(const FDMKV_Binding_t *binding, uint64_t transfer,
+    uint32_t slot, const char *event, const FDMKV_AppendHeader_t *header)
+{
+    if (!fdm_slot_trace_enabled()) {
+        return;
+    }
+    const FDMKV_Buffer_t *buffer = binding->buffer;
+    uint64_t now = clock_ns();
+    g_mutex_lock(&slot_trace_lock);
+    int written = fprintf(slot_trace_file,
+        "{\"version\":%u,\"protocol\":\"%s\",\"clock\":\"device_virtual_ns\",\"event\":\"%s\","
+        "\"ns\":%llu,\"controller\":%d,\"session\":%llu,\"generation\":%llu,"
+        "\"transfer_id\":%llu,\"slot\":%u,\"slots\":%u,\"completion_policy\":%u,\"failed\":%s,"
+        "\"packet_id\":%llu,\"bytes\":%llu,\"payload_bytes\":%llu,\"operation\":%u,\"batch\":%u,"
+        "\"layer\":%u,\"token_first\":%llu,\"token_count\":%u}\n",
+        binding->fragment_progress ? 2U : 1U,
+        binding->fragment_progress ? "fragment" : "legacy", event,
+        (unsigned long long)now, binding->fdm_ns->ctrl->drive_id,
+        (unsigned long long)buffer->identity.session_id,
+        (unsigned long long)buffer->identity.generation,
+        (unsigned long long)transfer, slot, buffer->input_slots, binding->fragment_completion_policy,
+        buffer->failed ? "true" : "false",
+        (unsigned long long)(header ? header->request_id : 0),
+        (unsigned long long)(header ? header->wire_bytes : 0),
+        (unsigned long long)(header ? header->payload_bytes : 0),
+        header ? header->operation : 0, header ? header->batch : 0,
+        header ? header->layer : 0,
+        (unsigned long long)(header ? header->token_first : 0),
+        header ? header->token_count : 0);
+    if (written < 0) {
+        femu_err("FDM slot trace write failed\n");
+    }
+    g_mutex_unlock(&slot_trace_lock);
+}
 
 void fdm_io_trace_begin(NvmeRequest *request)
 {

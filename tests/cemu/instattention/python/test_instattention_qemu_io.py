@@ -12,21 +12,106 @@ BUILD = Path(os.environ.get("CEMU_QEMU_BUILD_DIR", ROOT / "build")).resolve()
 
 
 class InstattentionQemuIoTest(unittest.TestCase):
+    def test_fdm_fragment_receive(self):
+        self.run_sources([
+            "hw/femu/fdm_kv_fragment.c",
+            "hw/femu/fdm_kv_receive.c",
+            "hw/femu/fdm_kv_admission.c",
+            "hw/femu/fdm_kv_ingress.c",
+            "tests/cemu/instattention/guest/test_fdm_fragment_receive.c",
+        ])
+
+    def test_fdm_requests(self):
+        self.run_sources([
+            "hw/femu/fdm_kv_admission.c",
+            "hw/femu/fdm_kv_ingress.c",
+            "hw/femu/fdm_kv_request.c",
+            "hw/femu/fdm_kv_fragment_request.c",
+            "hw/femu/fdm_kv_receive.c", "hw/femu/fdm_kv_fragment.c",
+            "tests/cemu/instattention/guest/test_fdm_no_dma.c",
+            "tests/cemu/instattention/guest/test_fdm_requests.c",
+        ])
+
+    def test_fdm_ingress_receive(self):
+        self.run_sources([
+            "hw/femu/fdm_kv_layout.c",
+            "hw/femu/fdm_kv_buffer.c",
+            "hw/femu/fdm_kv_receive.c",
+            "hw/femu/fdm_kv_fragment.c",
+            "hw/femu/fdm_kv_admission.c",
+            "hw/femu/fdm_kv_ingress.c",
+            "tests/cemu/instattention/guest/test_fdm_ingress_receive.c",
+        ])
+
     def test_fdm_kv_layout(self):
+        self.run_aggregate_test("test_fdm_kv_layout.c")
+
+    def test_fdm_reorder(self):
+        self.run_aggregate_test("test_fdm_reorder.c")
+
+    def test_fdm_fragment_aggregate(self):
+        self.run_aggregate_test("test_fdm_fragment_aggregate.c", [
+            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
+        ])
+
+    def test_fdm_fragment_aggregate_sanitized(self):
+        self.run_aggregate_test("test_fdm_fragment_aggregate.c", [
+            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
+        ], sanitize=True)
+
+    def test_fdm_fragment_pipeline(self):
+        self.run_fragment_pipeline(False)
+
+    def test_fdm_fragment_pipeline_sanitized(self):
+        self.run_fragment_pipeline(True)
+
+    def run_fragment_pipeline(self, sanitize):
+        self.run_aggregate_test("test_fdm_fragment_pipeline.c", [
+            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
+            "hw/femu/fdm_kv_request.c", "hw/femu/fdm_kv_fragment_request.c",
+            "hw/femu/fdm_kv_consume.c",
+        ], sanitize=sanitize)
+
+    def test_fdm_consume(self):
+        self.run_aggregate_test("test_fdm_consume.c", [
+            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
+            "hw/femu/fdm_kv_request.c", "hw/femu/fdm_kv_consume.c",
+            "hw/femu/fdm_kv_fragment_request.c",
+            "tests/cemu/instattention/guest/test_fdm_no_dma.c",
+        ])
+
+    def test_fdm_writer_reorder(self):
+        self.run_aggregate_test("test_fdm_writer_reorder.c", [
+            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
+            "hw/femu/fdm_kv_request.c", "hw/femu/fdm_kv_consume.c",
+            "hw/femu/fdm_kv_fragment_request.c",
+            "tests/cemu/instattention/guest/test_fdm_no_dma.c",
+        ])
+
+    def run_aggregate_test(self, source, extra_sources=(), sanitize=False):
         with tempfile.TemporaryDirectory(prefix="cemu-fdm-aggregate-") as directory:
             library = Path(directory) / "fdm_kv_aggregate.so"
+            flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else []
             subprocess.run([
                 "cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC",
+                *flags,
                 str(ROOT / "tests/cemu/kernel/fdm_kv_aggregate.c"),
-                str(ROOT / "hw/femu/fdm_kv_layout.c"), "-o", str(library),
+                str(ROOT / "hw/femu/fdm_kv_layout.c"),
+                str(ROOT / "hw/femu/fdm_kv_fragment.c"), "-o", str(library),
             ], check=True, timeout=120)
             executable = self.build_sources([
                 "hw/femu/fdm_kv_layout.c",
                 "hw/femu/fdm_kv_buffer.c",
                 "hw/femu/fdm_kv_receive.c",
-                "tests/cemu/instattention/guest/test_fdm_kv_layout.c",
-            ], directory)
-            subprocess.run([str(executable), str(library)], check=True, timeout=30)
+                "hw/femu/fdm_kv_fragment.c",
+                *extra_sources,
+                "tests/cemu/instattention/guest/" + source,
+            ], directory, sanitize=sanitize)
+            environment = os.environ.copy()
+            if sanitize:
+                environment["ASAN_OPTIONS"] = "detect_leaks=0:halt_on_error=1"
+                environment["UBSAN_OPTIONS"] = "halt_on_error=1"
+            subprocess.run([str(executable), str(library)], env=environment, check=True, timeout=30)
 
     def test_native_internal_entry(self):
         self.run_sources([
@@ -59,7 +144,7 @@ class InstattentionQemuIoTest(unittest.TestCase):
             executable = self.build_sources(sources, directory)
             subprocess.run([str(executable)], check=True, timeout=30)
 
-    def build_sources(self, sources, directory, shared=False):
+    def build_sources(self, sources, directory, shared=False, sanitize=False):
         database = BUILD / "compile_commands.json"
         if not database.exists():
             self.skipTest("configure/build QEMU first, or set CEMU_QEMU_BUILD_DIR")
@@ -77,10 +162,12 @@ class InstattentionQemuIoTest(unittest.TestCase):
                 flags.append(argument)
             position += 1
         objects = []
+        sanitize_flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if sanitize else []
         for index, source in enumerate(sources):
             output = Path(directory) / f"source-{index}.o"
             subprocess.run([
                 arguments[0], *flags, "-ffunction-sections", "-fdata-sections",
+                *sanitize_flags,
                 *(["-fPIC", "-fvisibility=hidden" if source.startswith("hw/") else
                    "-fvisibility=default", "-Wno-missing-prototypes"] if shared else []),
                 "-c", str(ROOT / source), "-o", str(output),
@@ -91,7 +178,9 @@ class InstattentionQemuIoTest(unittest.TestCase):
         ], text=True))
         executable = Path(directory) / ("native.so" if shared else "qemu-io-test")
         subprocess.run([
-            arguments[0], "-Wl,--gc-sections", *(["-shared"] if shared else []), *objects,
+            arguments[0], "-Wl,--gc-sections", *sanitize_flags,
+            *(["-no-pie"] if sanitize and not shared else []),
+            *(["-shared"] if shared else []), *objects,
             *libraries, "-ldl", "-pthread", "-lm",
             "-o", str(executable),
         ], check=True, timeout=120)

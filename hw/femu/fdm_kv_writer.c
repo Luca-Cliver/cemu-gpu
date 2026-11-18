@@ -320,6 +320,15 @@ bool fdm_kv_writer_drain(FDMKV_Binding_t *binding)
         return false;
     }
     if (!buffer->draining) {
+        /* 乱序页的 valid_tokens 是数量而非前缀；有洞时不能按 partial page 冲刷。 */
+        if (binding->reorder && !fdm_kv_reorder_drain_valid(buffer, binding->reorder)) {
+            return false;
+        }
+        if (binding->fragment_progress && (binding->ingress_request_count >
+            (binding->fragment_drain_request ? 1U : 0U) ||
+            !fdm_kv_fragment_drain_valid(buffer, binding->fragment_progress))) {
+            return false;
+        }
         for (uint32_t slot = 0; slot < buffer->hash_size; slot++) {
             for (uint32_t index = buffer->page_hash[slot]; index;
                  index = buffer->staged[index].hash_next) {

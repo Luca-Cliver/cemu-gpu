@@ -60,8 +60,19 @@ struct ioctl_fdm_kv_bind {
     uint64_t addr;
 };
 
+struct ioctl_fdm_kv_bind_fragment {
+    uint16_t rsid;
+    uint16_t pind;
+    uint32_t bytes;
+    uint64_t addr;
+    uint64_t write_bytes;
+    uint32_t max_inflight;
+    uint32_t reserved;
+};
+
 #define IOCTL_CEMU_CREATE_MRS_PINNED _IOWR(CEMU_IOCTL_MAGIC, 0x07, struct ioctl_create_mrs)
 #define IOCTL_CEMU_BIND_FDM_KV _IOW(CEMU_IOCTL_MAGIC, 0x08, struct ioctl_fdm_kv_bind)
+#define IOCTL_CEMU_BIND_FDM_KV_FRAGMENT _IOW(CEMU_IOCTL_MAGIC, 0x09, struct ioctl_fdm_kv_bind_fragment)
 
 #define IOCTL_CEMU_DOWNLOAD    _IOWR(CEMU_IOCTL_MAGIC, 0x00, struct ioctl_download)
 #define IOCTL_CEMU_UNLOAD      _IOW (CEMU_IOCTL_MAGIC, 0x01, struct ioctl_download)

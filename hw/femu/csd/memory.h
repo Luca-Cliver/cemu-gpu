@@ -77,6 +77,7 @@ typedef struct MemoryNamespace {
     struct FDMKV_Binding *fdm_kv_binding;
     GRWLock fdm_kv_binding_lock;
     GMutex fdm_kv_lock;
+    GSList *attention_inputs;
 } MemoryNamespace;
 
 typedef struct FemuCtrl FemuCtrl;

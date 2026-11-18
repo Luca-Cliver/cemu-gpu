@@ -44,6 +44,12 @@ static void nvme_remove_kvm_msi_virq(NvmeCQueue *cq)
 
 void nvme_native_release_irq(NvmeCQueue *cq)
 {
+    if (cq->software_irq) {
+        event_notifier_set_handler(&cq->guest_notifier, NULL);
+        event_notifier_cleanup(&cq->guest_notifier);
+        cq->software_irq = false;
+        return;
+    }
     if (cq->cqid && cq->irq_enabled && cq->virq >= 0) {
         nvme_remove_kvm_msi_virq(cq);
     }
@@ -197,12 +203,22 @@ void nvme_isr_notify_admin(void *opaque)
     return nvme_isr_notify_legacy(opaque);
 }
 
+static void nvme_software_irq(EventNotifier *notifier)
+{
+    NvmeCQueue *cq = container_of(notifier, NvmeCQueue, guest_notifier);
+    if (event_notifier_test_and_clear(notifier) && cq->is_active) {
+        /* 主循环持有 BQL；后台 poller 不直接修改模拟中断控制器。 */
+        nvme_isr_notify_legacy(cq);
+    }
+}
+
 void nvme_isr_notify_io(void *opaque)
 {
     NvmeCQueue *cq = opaque;
 
     /* Coperd: utilize irqfd mechanism */
-    if (cq->irq_enabled && cq->virq) {
+    if (cq->irq_enabled && (cq->software_irq ||
+        (cq->ctrl->native_kv ? cq->virq >= 0 : cq->virq != 0))) {
         event_notifier_set(&cq->guest_notifier);
         return;
     }
@@ -216,7 +232,12 @@ int nvme_setup_virq(FemuCtrl *n, NvmeCQueue *cq)
     int ret;
 
     if (n->native_kv && cq->cqid && cq->irq_enabled && !kvm_enabled()) {
-        return -1;
+        if (event_notifier_init(&cq->guest_notifier, 0)) {
+            return -1;
+        }
+        cq->software_irq = true;
+        event_notifier_set_handler(&cq->guest_notifier, nvme_software_irq);
+        return 0;
     }
     if (cq->cqid && cq->irq_enabled) {
         ret = nvme_add_kvm_msi_virq(n, cq);

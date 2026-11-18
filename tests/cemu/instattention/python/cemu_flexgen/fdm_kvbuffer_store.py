@@ -44,8 +44,13 @@ class FDM_KVbuffer:
             profiler=None,
             input_slots=0,
     ):
+        self.protocol = os.getenv("CEMU_FDM_KV_PROTOCOL", "legacy")
+        if self.protocol not in ("fragment", "legacy"):
+            raise ValueError("CEMU_FDM_KV_PROTOCOL must be fragment or legacy")
         if isinstance(input_slots, bool) or not isinstance(input_slots, Integral) or input_slots not in (0, 1, 2):
             raise ValueError("FDM input slots must be 0 (legacy), 1 or 2")
+        if self.protocol == "fragment" and input_slots == 0:
+            input_slots = 2
         dimensions = (batches, layers, heads, microbatch_size, nvm_namespace_id, batch_pages)
         capacities = (max_tokens, meta_bytes, data_bytes)
         for values, limit in ((dimensions, 2**32), (capacities, 2**64)):
@@ -70,7 +75,13 @@ class FDM_KVbuffer:
             raise ValueError("FDM KV ranges and input capacity must be 512-byte aligned")
         if not 512 + 2 * layout.head_dim * layout.dtype.itemsize <= input_bytes <= min(data_bytes, DATA_MR_BYTES):
             raise ValueError("FDM KV input must fit its header and one K/V row within MR1")
-        if input_bytes * max(1, input_slots) > min(data_bytes, DATA_MR_BYTES):
+        # 原应用整层包容量与设备片段槽容量分开，MR1 仍须容纳原 write。
+        self.slot_bytes = input_bytes
+        if self.protocol == "fragment":
+            self.slot_bytes = int(os.getenv("CEMU_FDM_FRAGMENT_BYTES", "1310720"))
+            if self.slot_bytes < 4608 or self.slot_bytes % 512:
+                raise ValueError("CEMU_FDM_FRAGMENT_BYTES must be 512-byte aligned and >= 4608")
+        if self.slot_bytes * max(1, input_slots) > min(data_bytes, DATA_MR_BYTES):
             raise ValueError("all FDM input slots must fit within MR1")
 
         self.layout = layout
@@ -100,6 +111,15 @@ class FDM_KVbuffer:
         self.nvm_namespace_id = nvm_namespace_id
         self.input_bytes = input_bytes
         self.input_slots = input_slots
+        self.async_io = os.getenv("CEMU_FDM_IO_MODE", "sync") == "async"
+        if os.getenv("CEMU_FDM_IO_MODE", "sync") not in ("sync", "async"):
+            raise ValueError("CEMU_FDM_IO_MODE must be sync or async")
+        if self.async_io and (os.getenv("CEMU_IO_BACKEND") != "uring" or
+                              self.protocol == "legacy" and input_slots != 2):
+            raise ValueError("async FDM requires CEMU_IO_BACKEND=uring and legacy requires two input slots")
+        self.inflight_packets = int(os.getenv("CEMU_FDM_MAX_INFLIGHT", "2")) if self.async_io else 1
+        if not (2 if self.async_io else 1) <= self.inflight_packets <= 4096:
+            raise ValueError("async CEMU_FDM_MAX_INFLIGHT must be between 2 and 4096")
         self.batch_pages = batch_pages
         self.aggregate_program = str(aggregate_program)
 
@@ -111,6 +131,7 @@ class FDM_KVbuffer:
         self._closed = False
         self._sealed = False
         self._accepted = {}
+        # 这是客户端提交前沿；异步模式下并非设备 MR0 中的 accepted。
         self._request_id = 1
         self._append_commands = 0
         self._appended_head_tokens = 0
@@ -142,7 +163,11 @@ class FDM_KVbuffer:
                     "fdm_kv_aggregate",
                 )
                 self._client.activate_program()
-                self._client.bind_fdm_kv_buffer(self._binding_descriptor())
+                if self.protocol == "fragment":
+                    self._client.bind_fdm_kv_buffer(self._binding_descriptor(),
+                        write_bytes=self.input_bytes, max_inflight=self.inflight_packets)
+                else:
+                    self._client.bind_fdm_kv_buffer(self._binding_descriptor())
                 self.registered = True
             except BaseException as error:
                 self._failure = error
@@ -152,34 +177,53 @@ class FDM_KVbuffer:
 
     def _binding_descriptor(self):
         descriptor = BIND_DESCRIPTOR.pack(
-            BIND_MAGIC, 2 if self.input_slots else BIND_VERSION, self.nvm_namespace_id, self.batch_pages,
-            self.session_id, self.generation, self.input_bytes,
+            BIND_MAGIC, 4 if self.protocol == "fragment" else 3 if self.async_io else 2 if self.input_slots else BIND_VERSION, self.nvm_namespace_id, self.batch_pages,
+            self.session_id, self.generation, self.slot_bytes,
             self.batches, self.layers, self.heads, self.layout.head_dim,
             self.max_tokens, self.layout.channels_per_page, self.layout.dtype.itemsize,
             self.layout.page_bytes, 0,
         )
+        if self.protocol == "fragment":
+            return descriptor + struct.pack("<4I3Q", self.input_slots, 3,
+                2 if self.async_io else 1, 65536, self.max_tokens, 0, 0)
+        if self.async_io:
+            return descriptor + struct.pack("<2I6IQ", self.input_slots, 2,
+                2, 0, self.inflight_packets, 65536, 1, 96, self.max_tokens)
         return descriptor + struct.pack("<2I", self.input_slots, 1) if self.input_slots else descriptor
 
     def close(self):
         with self._lock:
+            completion_error = None
             if self._client is not None:
                 if self.registered:
-                    if self._failure is None and self._accepted and not self._sealed:
-                        self.drain()
-                    self._client.release_memory_ranges()
+                    try:
+                        if self._failure is None and self._accepted and not self._sealed:
+                            self.drain()
+                    except BaseException as error:
+                        completion_error = error
+                    try:
+                        self._client.release_memory_ranges()
+                    except BaseException as error:
+                        # 删除失败保留句柄供重试；已删除后上抛的 CQE 错误仍需清理。
+                        if self._client.memory_range_count != 0:
+                            raise
+                        completion_error = completion_error or error
                 self._client.close()
                 self._client = None
-
             self._rsid = None
             self.registered = False
             self._closed = True
             if self._packet_trace is not None:
                 self._packet_trace.close()
                 self._packet_trace = None
+            if completion_error is not None:
+                raise completion_error
 
     def check_ready(self):
         if not self.registered or self._failure is not None:
             raise RuntimeError("FDM KV buffer is closed or failed") from self._failure
+        if self.async_io:
+            self._client.poll_writes()
 
     def _coordinate(self, stream):
         per_microbatch = self.layers * self.microbatch_size * self.heads
@@ -195,7 +239,7 @@ class FDM_KVbuffer:
             raise OverflowError("FDM packet sequence exhausted")
         wire_bytes = (512 + len(payload) + 511) // 512 * 512
         if wire_bytes > self.input_bytes:
-            raise ValueError("FDM KV packet exceeds the input slot")
+            raise ValueError("FDM KV packet exceeds application input capacity")
         with profile_scope(stack_profiler(self.profiler), phase + ".fdm_packet_pack_wall", wire_bytes):
             header = APPEND_HEADER.pack(
                 0x31564B46, 2, 512, operation, self.session_id, self.generation,
@@ -213,7 +257,9 @@ class FDM_KVbuffer:
                 finished = time.perf_counter_ns()
                 self._packet_trace.write(json.dumps(dict(version=1, tid=get_native_id(),
                     session=self.session_id, packet_id=self._request_id, phase=phase,
+                    protocol=self.protocol, packet_id_scope="application",
                     bytes=wire_bytes, start_ns=started, end_ns=finished, success=success,
+                    completion_boundary="submission" if self.async_io and operation != 2 else "write_return",
                     request=request_context(self.profiler))) + "\n")
         self._request_id += 1
         self._max_packet = max(self._max_packet, wire_bytes)
@@ -354,6 +400,8 @@ class FDM_KVbuffer:
 
     def flush(self):
         self.check_ready()
+        if self.async_io:
+            self._client.drain_writes()
 
     def drain(self):
         with self._lock:
@@ -378,17 +426,25 @@ class FDM_KVbuffer:
                               "inflight_blocks", "peak_inflight_blocks", "pending_ready_ns"),
                              struct.unpack_from("<11Q", header, 264)))
             sealed, failed = struct.unpack_from("<2I", header, 184)
-            bitmap_bytes = (self.input_bytes // 4 + 7) // 8
+            bitmap_bytes = (self.slot_bytes // 4 + 7) // 8
             head_offset = (size + RECEIVE_STATE_BYTES + bitmap_bytes + 7) // 8 * 8
             aligned = head_offset // 512 * 512
             head = self._client.read_range_bytes(0, (head_offset - aligned + 40 + 511) // 512 * 512, aligned)
             stats.update(zip(("accepted_stream0", "token_k", "channel_k", "token_v"),
                              struct.unpack_from("<4Q", head, head_offset - aligned)))
             stats.update(sealed=sealed, failed=failed, memory_bytes=self.meta_bytes + self.data_bytes,
+                         protocol=self.protocol, input_bytes=self.input_bytes,
+                         slot_bytes=self.slot_bytes, input_slots=self.input_slots,
+                         input_pool_bytes=self.slot_bytes * max(1, self.input_slots),
+                         device_append_command_unit="fragment" if self.protocol == "fragment" else "application_packet",
+                         device_fragment_commands=stats["append_commands"] if self.protocol == "fragment" else 0,
                          client_append_commands=self._append_commands,
                          client_appended_head_tokens=self._appended_head_tokens,
                          client_append_batch_max_bytes=self._max_packet,
-                         client_append_queue_depth=1, client_append_peak_inflight=int(bool(self._append_commands)))
+                         client_append_queue_depth=self.inflight_packets,
+                         client_append_peak_inflight=None if self.async_io else int(bool(self._append_commands)),
+                         completion_policy="consumed" if self.async_io else "received",
+                         client_frontier="submitted" if self.async_io else "received")
             return stats
 
     def __enter__(self):

@@ -14,9 +14,98 @@ vLLM / Llama-3.1-8B 的接入设计见
 物理硬件阶段、作者 NVMeVirt 模拟的已知边界、当前 CEMU 实现的逐项对应见
 [物理阶段对应表](PHYSICAL_STAGE_MAPPING.md)。
 
-2026-11-04 下午关于 KV `pwrite` 提交后返回、设备多块 input、包级 SQ/CQ、
-共享完成环与源缓冲区延迟释放的初步方案见
-[FDM 异步写入设计讨论记录](FDM_ASYNC_PWRITE_DESIGN_2026-11-04.md)；该方案尚未实现。
+## 下一阶段唯一设计入口（2026-11-17）
+
+**后续 KV I/O 改造以 [命令片段传输与增量聚合设计](FDM_KV_FRAGMENT_DESIGN.md) 为准。**
+不扩展 NVMe 命令字段；每条命令的 payload 携带 KV 语义头、逻辑偏移和有效长度；
+复用现有复制调整源对齐，通过 SG/PRP 引用原 KV 页。设备按命令片段分配统一空闲槽，
+片段聚合后即归还槽位，不等整包，不按包 ID 查槽，不设置补洞专用槽。
+第一版限制完整向量分片，部分向量覆盖表留作后续扩展；同步/异步均须保留。
+
+片段路径已完成 vLLM OPT-13B B8/P1024/D16 的同步 pwrite 与异步 io_uring 双模式验收；
+须显式设置 `CEMU_FDM_KV_PROTOCOL=fragment`。两轮的完成策略、原始日志标识及性能口径见
+[片段基线验收](FDM_KV_FRAGMENT_DESIGN.md#vllm-fragment-baseline)。
+早期整包设计稿已移除；必要的实现事实、历史验证和模块更新说明迁至
+[旧 I/O 基线与构建记录](FDM_KV_IO_BASELINE.md)。下文未显式指定 fragment 的旧实验命令仍运行 legacy，
+不能用其 PASS 代替片段协议验收。
+
+## vLLM 异步槽位行为诊断（2026-11-16）
+
+用于观察直接提交 SQE、`IOSQE_ASYNC` 派发 io-wq 后的完整链路。仍用
+OPT-13B / B8 / P1024 / 16 次 Decode、32 LUN、11.2 GB/s 理想等效配置；
+不是 FlexGen microbatch。当前 vLLM 异步入口使用两个 input 槽：一个普通槽、
+一个补洞专用槽；后者不是可供任意包使用的第二个普通槽。
+
+异步正式脚本将 KV 数据区调整为 12 GiB 加一个额外 input 槽的对齐空间，管理区为
+256 MiB；同步仍为 8 GiB/128 MiB。vLLM 的 `max_tokens=1041` 在全长乱序窗口下
+需要 2713600 个暂存页（约 10.35 GiB，不含 input），旧同步容量会在绑定时失败。
+预检查、生成的 `adapter.json` 与 `workload-settings.txt` 使用同一组容量，仍在
+当前 16 GiB FDM namespace 内；仅换提交方式而保留旧容量是不够的。
+
+正常关闭旧 VM 后，在 Host 执行（默认系统盘为现有 `cemu-vllm-runtime/guest.qcow2`）：
+
+```bash
+cd /home/lihan/cemu/CEMU
+make -C build -j4 &&
+make -C tests/cemu/kernel ../build/fdm_kv_aggregate.so ../build/sparf_attention_devptr.so &&
+sudo env \
+  CEMU_VLLM_TEST_PROFILE=b8-p1024-d16 \
+  CEMU_FDM_AGGREGATE_MODE=poll \
+  CEMU_NATIVE_SLOT_TRACE=1 \
+  CEMU_NATIVE_KERNEL=/home/lihan/cemu/linux-cemu/arch/x86/boot/bzImage \
+  bash femu-scripts/run-vllm-opt-test.sh
+```
+
+本次诊断没有修改内核，已匹配当前内核的镜像无需重新安装模块。
+若 vLLM 专用镜像仍是旧版本，须先按 [基线构建与模块更新说明](FDM_KV_IO_BASELINE.md)
+安装匹配的内核模块/NVIDIA DKMS；不能只看 `uname -r` 相同就认为兼容。
+已有匹配模块包时可在 Guest、GPU/DRM 尚未加载前运行
+`bash /root/CEMU/femu-scripts/install-async-guest-modules.sh`，该脚本核验构建指纹。
+
+Guest 登录后执行；不要把下面命令发到 Host，也不要格式化 NVM：
+
+```bash
+(
+  set -euo pipefail
+  export LC_ALL=C LANG=C
+  mkdir -p /root/CEMU
+  mountpoint -q /root/CEMU ||
+    mount -t 9p -o ro,trans=virtio,version=9p2000.L cemusrc /root/CEMU
+  env CEMU_FDM_IO_MODE=async CEMU_IO_BACKEND=uring \
+    CEMU_FDM_MAX_INFLIGHT=2 CEMU_VLLM_STACK_TRACE=1 \
+    bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh
+)
+```
+
+脚本重新编译 vLLM 环境的客户端，运行 ratio 测量和正式推理，检查输出长度、
+5440 个 APPEND、640 次 Attention EXEC 与最终 drain。不代表已验证完整模型 logits。
+每轮使用新 QEMU/native NVM 会话；不要在已使用的 NVM 上直接重复第二轮。
+
+新增 `fdm-slots.jsonl` 只记录新异步描述协议的包级转移，不逐 NVMe 分片/轮询打印：
+
+```text
+queued → granted → received → ready → consume_begin → consumed → retired
+登记包    分到槽     payload收齐   模型deadline满足  首次消费       input访问结束  槽所有权归还
+```
+
+`consumed` 与 `retired` 分开：EMPTY 不等于准入表已经释放所有片段引用；
+`retired` 也不是 Guest 看到 CQE 的时刻。DRAIN 的消费区间包括等待 NAND 最终下放。
+每个事件携带 session/generation/transfer_id/slot；`received` 额外携带应用 packet_id、
+batch/layer/token 坐标和包大小。后台消费可能分 chunk 或暂停，首尾区间不是纯算子 CPU 时间。
+
+测试目录自动保存：
+
+- `uring.*.jsonl`、`uring-summary.json`：Host 软件请求提交、CQE、源缓冲释放（Guest 时钟）。
+- `fdm-slots.jsonl`：设备包级生命周期（设备 virtual 时钟）。
+- `slot-packets.csv`：逐包各阶段时间戳、准入等待、接收、消费、退休等待和槽占用毫秒数。
+- `slot-summary.json`、`slot-analysis.txt`：各槽使用次数、峰值占槽/待准入包数、各区间统计。
+
+分析器检查缺事件/失败、同包重复事件和同槽重用重叠；不完整包单独列出，不冒充成功统计。
+这些时间跨包重叠，不能直接相加当端到端耗时，也不能直接减 Guest 的时间戳。
+需实时查看设备行为时，在另一个 Guest SSH 终端运行
+`tail -f /root/cemu-logs/fdm-slots.jsonl`；Ctrl-C 只结束该 SSH 终端里的 tail。
+关闭诊断用 Host `CEMU_NATIVE_SLOT_TRACE=0`。跟踪有额外日志开销，判断小优化的收益需要
+同配置、同计时开关的 A/B；不能把这轮带诊断结果直接与无诊断基线归因比较。
 
 ## InstAttention FlexGen 接入（2026-10-26）
 

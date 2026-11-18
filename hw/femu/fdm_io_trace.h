@@ -41,6 +41,10 @@ typedef struct FdmIoTrace {
 } FdmIoTrace;
 
 struct NvmeRequest;
+struct FDMKV_Binding;
+bool fdm_slot_trace_enabled(void);
+void fdm_slot_trace_event(const struct FDMKV_Binding *binding, uint64_t transfer,
+    uint32_t slot, const char *event, const FDMKV_AppendHeader_t *header);
 void fdm_io_trace_begin(struct NvmeRequest *request);
 void fdm_io_trace_end(struct NvmeRequest *request);
 void fdm_io_trace_background(struct NvmeRequest *request, uint16_t qid);

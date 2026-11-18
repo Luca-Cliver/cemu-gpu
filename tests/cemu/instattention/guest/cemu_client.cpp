@@ -1,9 +1,12 @@
 #include "cemu_client.h"
 #include "io_transport.h"
+#include "owned_write_buffer.h"
 
 #include "../../cemu_ioctl.h"
 #include "../../util.h"
 #include "../../../../hw/femu/fdm_kv_buffer_abi.h"
+#include "../../../../hw/femu/fdm_kv_fragment.h"
+#include "../../../../hw/femu/fdm_attention_io_abi.h"
 
 #include <cerrno>
 #include <chrono>
@@ -16,12 +19,120 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
 namespace cemu::instattention {
+
+struct AsyncAttentionWrites {
+    UringWriteQueue queue;
+    std::uint64_t generation = 1;
+    unsigned submitted = 0;
+    bool failed = false;
+    explicit AsyncAttentionWrites(std::size_t bytes) : queue(2, bytes) {}
+};
+
+struct AsyncKvWrites {
+    FDMKV_BindIoParams_t descriptor;
+    UringWriteQueue queue;
+    std::mutex mutex;
+    std::vector<std::uint64_t> submitted;
+    bool sealed = false;
+    bool fragment = false;
+    bool asynchronous = true;
+    bool failed = false;
+
+    explicit AsyncKvWrites(const FDMKV_BindIoParams_t &wire)
+        : descriptor(wire), queue(wire.io.max_inflight_packets,
+            wire.slots.base.input_bytes * wire.io.max_inflight_packets),
+          submitted(static_cast<std::size_t>(wire.slots.base.geometry.batches) *
+                    wire.slots.base.geometry.layers * wire.slots.base.geometry.heads, 0) {}
+
+    void submit(int fd, const void *data, std::size_t size, std::uint64_t offset)
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        FDMKV_AppendHeader_t packet;
+        if (size < 512 || size % 512 || size > descriptor.slots.base.input_bytes)
+            throw std::invalid_argument("invalid async KV packet size");
+        std::memcpy(&packet, data, sizeof(packet));
+        const auto &base = descriptor.slots.base;
+        const auto &geometry = base.geometry;
+        if (sealed || failed || packet.magic != CEMU_FDM_KV_PACKET_MAGIC ||
+            packet.version != CEMU_FDM_KV_LAYER_PACKET_VERSION || packet.header_bytes != 512 ||
+            packet.session_id != base.session_id || packet.generation != base.generation ||
+            packet.wire_bytes != size || !packet.request_id)
+            throw std::invalid_argument("invalid async KV packet identity");
+        const bool drain = packet.operation == FDM_KV_OP_DRAIN;
+        if (drain) {
+            if (size != 512 || packet.payload_bytes || packet.batch || packet.layer ||
+                packet.head_first || packet.head_count || packet.token_first ||
+                packet.token_count || packet.batch_count)
+                throw std::invalid_argument("invalid async KV drain");
+        } else {
+            if (packet.operation != FDM_KV_OP_APPEND || !packet.batch_count ||
+                packet.batch >= geometry.batches || packet.batch_count > geometry.batches - packet.batch ||
+                packet.layer >= geometry.layers || !packet.head_count || packet.head_first >= geometry.heads ||
+                packet.head_count > geometry.heads - packet.head_first || !packet.token_count ||
+                packet.token_first >= geometry.max_tokens || packet.token_count > geometry.max_tokens - packet.token_first ||
+                packet.payload_bytes > size - 512 || size - 512 - packet.payload_bytes >= 512 ||
+                packet.payload_bytes != static_cast<std::uint64_t>(packet.batch_count) * packet.head_count *
+                    packet.token_count * 2 * geometry.head_dim * geometry.element_bytes)
+                throw std::invalid_argument("invalid async KV coordinates/payload");
+            // 限制提交前沿，不限制设备到达顺序：补洞包必须先进入提交序列。
+            for (std::uint32_t batch = packet.batch; batch < packet.batch + packet.batch_count; ++batch)
+                for (std::uint32_t head = packet.head_first; head < packet.head_first + packet.head_count; ++head)
+                    if (submitted[(static_cast<std::size_t>(batch) * geometry.layers + packet.layer) * geometry.heads + head] != packet.token_first)
+                        throw std::invalid_argument("async KV must extend each stream's submitted prefix");
+        }
+        // DRAIN 是生命周期屏障，先等已提交包进入并退出内核，避免它抢先获得 transfer_id。
+        FDMKV_FragmentHeader control;
+        if (drain && fragment) {
+            control = {};
+            control.magic = CEMU_FDM_KV_FRAGMENT_MAGIC;
+            control.version = CEMU_FDM_KV_FRAGMENT_VERSION;
+            control.header_bytes = 512;
+            control.operation = FDM_KV_OP_DRAIN;
+            control.session_id = base.session_id;
+            control.generation = base.generation;
+            data = &control;
+        }
+        try {
+            // 关闭入口再等 CQ；控制写仍走标准文件 I/O，直到设备最终 sealed 才返回。
+            if (drain) {
+                sealed = true;
+                queue.drain();
+            }
+            if (asynchronous) {
+                queue.submit(fd, data, size, offset, fragment ? 512 : 0);
+            } else {
+                OwnedWriteBuffer buffer(data, size, size, fragment ? 512 : 0);
+                ssize_t result;
+                do {
+                    result = ::pwrite(fd, buffer.data(), size, static_cast<off_t>(offset));
+                } while (result < 0 && errno == EINTR);
+                if (result < 0)
+                    throw std::system_error(errno, std::generic_category(), "fragment pwrite");
+                if (static_cast<std::size_t>(result) != size)
+                    throw std::runtime_error("short fragment pwrite; session cannot be retried");
+            }
+            if (drain) queue.drain();
+        } catch (...) {
+            failed = true;
+            throw;
+        }
+        if (drain) {
+            return;
+        } else {
+            for (std::uint32_t batch = packet.batch; batch < packet.batch + packet.batch_count; ++batch)
+                for (std::uint32_t head = packet.head_first; head < packet.head_first + packet.head_count; ++head)
+                    submitted[(static_cast<std::size_t>(batch) * geometry.layers + packet.layer) * geometry.heads + head] += packet.token_count;
+        }
+    }
+};
+
 namespace {
 
 constexpr std::size_t kIoAlignment = 4096;
@@ -195,7 +306,9 @@ CemuClient::CemuClient(CemuClient &&other) noexcept
       memory_ranges_created_(std::exchange(other.memory_ranges_created_, false)),
       memory_ranges_pinned_(std::exchange(other.memory_ranges_pinned_, false)),
       memory_ranges_(std::move(other.memory_ranges_)),
-      memory_fds_(std::move(other.memory_fds_))
+      memory_fds_(std::move(other.memory_fds_)),
+      async_kv_(std::move(other.async_kv_)),
+      async_attention_(std::move(other.async_attention_))
 {
     other.memory_fds_.clear();
 }
@@ -220,6 +333,8 @@ CemuClient &CemuClient::operator=(CemuClient &&other) noexcept
     memory_ranges_pinned_ = std::exchange(other.memory_ranges_pinned_, false);
     memory_ranges_ = std::move(other.memory_ranges_);
     memory_fds_ = std::move(other.memory_fds_);
+    async_kv_ = std::move(other.async_kv_);
+    async_attention_ = std::move(other.async_attention_);
     other.memory_fds_.clear();
     return *this;
 }
@@ -381,6 +496,8 @@ void CemuClient::release_memory_ranges()
     if (!memory_ranges_created_) {
         return;
     }
+    std::exception_ptr completion_error;
+    try { drain_writes(); } catch (...) { completion_error = std::current_exception(); }
     int status;
     if (memory_ranges_pinned_) {
         ioctl_create_mrs request = {};
@@ -411,9 +528,32 @@ void CemuClient::release_memory_ranges()
     }
     memory_fds_.clear();
     memory_ranges_.clear();
+    async_kv_.reset();
+    async_attention_.reset();
+    if (completion_error) std::rethrow_exception(completion_error);
 }
 
-void CemuClient::bind_fdm_kv_buffer(const void *metadata, std::size_t metadata_size)
+void CemuClient::enable_async_attention()
+{
+    ensure_memory_ranges_created();
+    if (!use_io_uring() || !memory_ranges_pinned_ || memory_ranges_.size() != 11 ||
+        async_attention_ || async_kv_ || memory_ranges_[0].size <= 512 || memory_ranges_[4].size <= 512)
+        throw std::invalid_argument("async Attention requires uring and an exclusive pinned 11-MR slot");
+    auto pending = std::make_unique<AsyncAttentionWrites>(memory_ranges_[0].size + memory_ranges_[4].size);
+    int nsid = ioctl(namespace_fd_, NVME_IOCTL_ID);
+    if (nsid < 0) throw_system_error("query Attention namespace");
+    nvme_passthru_cmd command = {};
+    command.opcode = 0x21;
+    command.nsid = nsid;
+    command.cdw10 = CEMU_ATTENTION_INPUT_SELECTOR | (static_cast<std::uint32_t>(memory_range_set_id_) << 16);
+    int status = ioctl(namespace_fd_, NVME_IOCTL_ADMIN_CMD, &command);
+    if (status < 0) throw_system_error("bind asynchronous Attention inputs");
+    if (status) throw std::runtime_error("bind asynchronous Attention inputs: NVMe status " + std::to_string(status));
+    async_attention_ = std::move(pending);
+}
+
+void CemuClient::bind_fdm_kv_buffer(const void *metadata, std::size_t metadata_size,
+                                   std::size_t write_bytes, std::uint32_t max_inflight)
 {
     ensure_open();
     ensure_memory_ranges_created();
@@ -421,16 +561,87 @@ void CemuClient::bind_fdm_kv_buffer(const void *metadata, std::size_t metadata_s
     if (program_target_ != static_cast<int>(ProgramTarget::Host)) {
         throw std::invalid_argument("FDM KV aggregation requires a Host program");
     }
+    std::unique_ptr<AsyncKvWrites> pending;
+    if (metadata && metadata_size == sizeof(FDMKV_BindFragmentParams_t)) {
+        FDMKV_BindFragmentParams_t wire;
+        std::memcpy(&wire, metadata, sizeof(wire));
+        if (wire.slots.base.version == CEMU_FDM_KV_BIND_FRAGMENT_VERSION) {
+            const auto &base = wire.slots.base;
+            const auto &geometry = base.geometry;
+            bool asynchronous = wire.completion_policy == FDM_KV_COMPLETE_CONSUMED;
+            std::uint64_t vector_bytes = static_cast<std::uint64_t>(geometry.head_dim) * geometry.element_bytes;
+            if (!memory_ranges_pinned_ || async_kv_ || async_attention_ ||
+                memory_ranges_.size() < 2 || memory_ranges_.size() > CEMU_FDM_KV_MAX_DATA_MRS + 1 ||
+                wire.slots.transfer_protocol != CEMU_FDM_KV_TRANSFER_FRAGMENT_PROTOCOL ||
+                !wire.slots.input_slots || wire.slots.input_slots > CEMU_FDM_KV_MAX_INPUT_SLOTS ||
+                (!asynchronous && wire.completion_policy != FDM_KV_COMPLETE_RECEIVED) ||
+                wire.reserved[0] || wire.reserved[1] ||
+                wire.max_pending_commands < wire.slots.input_slots || wire.max_pending_commands > 65536 ||
+                !wire.window_tokens || wire.window_tokens != geometry.max_tokens ||
+                base.input_bytes < 4608 || base.input_bytes > 0x7ffff000 || base.input_bytes % 512 ||
+                base.input_bytes * wire.slots.input_slots > memory_ranges_[1].size ||
+                write_bytes <= 512 || write_bytes > 0x7ffff000 || write_bytes % 512 ||
+                write_bytes > memory_ranges_[1].size || !max_inflight || max_inflight > 4096 ||
+                write_bytes > std::numeric_limits<std::size_t>::max() / max_inflight ||
+                !geometry.batches || !geometry.layers || !geometry.heads || !vector_bytes ||
+                vector_bytes > 4096 || 4096 % vector_bytes ||
+                static_cast<std::uint64_t>(geometry.batches) * geometry.layers > (1U << 24) / geometry.heads)
+                throw std::invalid_argument("invalid fragment binding/ownership budget");
+            if (asynchronous && !use_io_uring())
+                throw std::invalid_argument("asynchronous fragments require CEMU_IO_BACKEND=uring");
+            // 复用提交前沿和源缓冲区额度；设备槽容量与应用整层包容量不再混用。
+            FDMKV_BindIoParams_t ownership = {};
+            ownership.slots = wire.slots;
+            ownership.slots.base.input_bytes = write_bytes;
+            ownership.io.max_inflight_packets = max_inflight;
+            pending = std::make_unique<AsyncKvWrites>(ownership);
+            pending->fragment = true;
+            pending->asynchronous = asynchronous;
+            ioctl_fdm_kv_bind_fragment request = {};
+            static_assert(sizeof(request) == 32);
+            request.rsid = memory_range_set_id_;
+            request.pind = program_id_;
+            request.bytes = metadata_size;
+            request.addr = reinterpret_cast<std::uintptr_t>(metadata);
+            request.write_bytes = write_bytes;
+            request.max_inflight = max_inflight;
+            if (ioctl(control_fd_, IOCTL_CEMU_BIND_FDM_KV_FRAGMENT, &request) != 0)
+                throw_system_error("register fragment FDM KV input");
+            async_kv_ = std::move(pending);
+            return;
+        }
+    }
+    if (write_bytes || max_inflight)
+        throw std::invalid_argument("fragment ownership options require binding version 4");
+    if (metadata_size == sizeof(FDMKV_BindIoParams_t) && metadata) {
+        FDMKV_BindIoParams_t wire;
+        std::memcpy(&wire, metadata, sizeof(wire));
+        const auto &geometry = wire.slots.base.geometry;
+        if (!use_io_uring())
+            throw std::system_error(std::make_error_code(std::errc::operation_not_supported),
+                                    "async FDM binding requires CEMU_IO_BACKEND=uring");
+        if (!memory_ranges_pinned_ || async_kv_ ||
+            wire.slots.base.version != CEMU_FDM_KV_BIND_IO_VERSION ||
+            wire.slots.transfer_protocol != CEMU_FDM_KV_TRANSFER_DESCRIPTOR_PROTOCOL ||
+            wire.slots.input_slots != 2 || wire.io.rescue_slots != 1 ||
+            wire.io.completion_policy != FDM_KV_COMPLETE_CONSUMED || wire.io.flags ||
+            !wire.io.max_inflight_packets || wire.io.max_inflight_packets > 4096 ||
+            !wire.slots.base.input_bytes || wire.slots.base.input_bytes > 0x7ffff000 ||
+            !geometry.batches || !geometry.layers || !geometry.heads || !geometry.head_dim || !geometry.element_bytes ||
+            static_cast<std::uint64_t>(geometry.batches) * geometry.layers > (1U << 24) / geometry.heads)
+            throw std::invalid_argument("invalid asynchronous KV binding/ownership budget");
+        pending = std::make_unique<AsyncKvWrites>(wire);
+    }
     if (memory_ranges_.size() < 2 || memory_ranges_.size() > CEMU_FDM_KV_MAX_DATA_MRS + 1 || !metadata ||
-        (metadata_size != sizeof(FDMKV_BindParams_t) && metadata_size != sizeof(FDMKV_BindSlotsParams_t))) {
+        (metadata_size != sizeof(FDMKV_BindParams_t) && metadata_size != sizeof(FDMKV_BindSlotsParams_t) && !pending)) {
         throw std::invalid_argument("FDM KV binding requires metadata/data ranges and an 80/88-byte descriptor");
     }
-    if (metadata_size == sizeof(FDMKV_BindSlotsParams_t)) {
+    if (metadata_size == sizeof(FDMKV_BindSlotsParams_t) || pending) {
         FDMKV_BindSlotsParams_t descriptor;
         std::memcpy(&descriptor, metadata, sizeof(descriptor));
-        if (!memory_ranges_pinned_ || descriptor.base.version != CEMU_FDM_KV_BIND_SLOTS_VERSION ||
+        if (!pending && (!memory_ranges_pinned_ || descriptor.base.version != CEMU_FDM_KV_BIND_SLOTS_VERSION ||
             !descriptor.input_slots || descriptor.input_slots > CEMU_FDM_KV_MAX_INPUT_SLOTS ||
-            descriptor.transfer_protocol != CEMU_FDM_KV_TRANSFER_PROTOCOL) {
+            descriptor.transfer_protocol != CEMU_FDM_KV_TRANSFER_PROTOCOL)) {
             throw std::invalid_argument("tagged FDM binding requires pinned MRS and supported slot protocol");
         }
         ioctl_fdm_kv_bind request = {};
@@ -441,6 +652,7 @@ void CemuClient::bind_fdm_kv_buffer(const void *metadata, std::size_t metadata_s
         if (ioctl(control_fd_, IOCTL_CEMU_BIND_FDM_KV, &request) != 0) {
             throw_system_error("register tagged FDM KV input");
         }
+        async_kv_ = std::move(pending);
         return;
     }
     if (memory_ranges_pinned_) {
@@ -490,8 +702,36 @@ void CemuClient::write_range(std::size_t range_index,
         throw std::out_of_range("aligned write exceeds the memory range");
     }
 
-    AlignedBuffer buffer(io_size);
-    std::memcpy(buffer.data(), data, size);
+    if (async_attention_ && (range_index == 0 || range_index == 4)) {
+        auto &state = *async_attention_;
+        unsigned bit = range_index == 0 ? 1 : 2;
+        if (state.failed || state.submitted & bit || range_offset || size > memory_ranges_[range_index].size - 512)
+            throw std::invalid_argument("Attention input generation already submitted or invalid range");
+        std::vector<std::uint8_t> packet(memory_ranges_[range_index].size, 0);
+        FdmAttentionInputHeader header = {CEMU_ATTENTION_INPUT_MAGIC, 1, state.generation, size,
+                                         static_cast<std::uint32_t>(range_index), 0};
+        static_assert(sizeof(header) == 32);
+        std::memcpy(packet.data(), &header, sizeof(header));
+        std::memcpy(packet.data() + 512, data, size);
+        if (profile) profile->bytes = packet.size();
+        timer.mark(&IoProfile::prepare_ns);
+        try {
+            state.queue.submit(memory_fds_[range_index], packet.data(), packet.size(), memory_ranges_[range_index].offset);
+            state.submitted |= bit;
+        } catch (...) { state.failed = true; throw; }
+        timer.mark(&IoProfile::wait_ns);
+        return;
+    }
+    if (async_kv_ && range_index == 1) {
+        if (range_offset || size != io_size)
+            throw std::invalid_argument("async KV writes require a complete aligned packet at offset zero");
+        if (profile) profile->bytes = size;
+        timer.mark(&IoProfile::prepare_ns);
+        async_kv_->submit(memory_fds_[range_index], data, size, memory_ranges_[range_index].offset);
+        timer.mark(&IoProfile::wait_ns);
+        return;
+    }
+    OwnedWriteBuffer buffer(data, size, io_size);
     const std::uint64_t file_offset = memory_ranges_[range_index].offset + range_offset;
     if (profile) profile->bytes = io_size;
     timer.mark(&IoProfile::prepare_ns);
@@ -581,10 +821,12 @@ std::uint32_t CemuClient::execute(const ExecuteOptions &options,
     }
 
     nvme_passthru_cmd command = {};
+    if (async_attention_ && (async_attention_->failed || async_attention_->submitted != 3 || options.cparam2))
+        throw std::logic_error("async Attention EXEC requires this generation's Q and mean submissions");
     prep_nvme_passthru_program_execute(
         &command,
         options.cparam1,
-        options.cparam2,
+        async_attention_ ? async_attention_->generation : options.cparam2,
         program_id_,
         memory_range_set_id_,
         0,
@@ -596,9 +838,20 @@ std::uint32_t CemuClient::execute(const ExecuteOptions &options,
 
     if (profile) profile->bytes = metadata_size;
     timer.mark(&IoProfile::prepare_ns);
-    const int status = use_io_uring()
-        ? uring_execute(namespace_fd_, command)
-        : ioctl(namespace_fd_, NVME_IOCTL_IO_CMD, &command);
+    int status;
+    try {
+        status = use_io_uring() ? uring_execute(namespace_fd_, command) : ioctl(namespace_fd_, NVME_IOCTL_IO_CMD, &command);
+        // 不在 EXEC 前等待 Q/mean；设备在各自使用点等待。完成后回收源缓冲。
+        if (async_attention_) {
+            async_attention_->queue.drain();
+            async_attention_->failed = status != 0 || async_attention_->generation == UINT64_MAX;
+            async_attention_->generation++;
+            async_attention_->submitted = 0;
+        }
+    } catch (...) {
+        if (async_attention_) async_attention_->failed = true;
+        throw;
+    }
     timer.mark(&IoProfile::wait_ns);
     if (status < 0) {
         throw_system_error("execute CEMU program " + program_name_);
@@ -611,8 +864,25 @@ std::uint32_t CemuClient::execute(const ExecuteOptions &options,
     return command.result;
 }
 
+void CemuClient::poll_writes()
+{
+    if (async_kv_) async_kv_->queue.reap();
+    if (async_attention_) async_attention_->queue.reap();
+}
+
+void CemuClient::drain_writes()
+{
+    if (async_kv_) async_kv_->queue.drain();
+    if (async_attention_) async_attention_->queue.drain();
+}
+
 void CemuClient::close() noexcept
 {
+    try { drain_writes(); } catch (...) {}
+    // vLLM worker 可能用 _exit 结束；正常关闭会话时显式落盘完成记录。
+    uring_flush_trace();
+    async_kv_.reset();
+    async_attention_.reset();
     if (control_fd_ >= 0 && memory_ranges_created_) {
         ioctl_create_mrs request = {};
         request.rsid = memory_range_set_id_;

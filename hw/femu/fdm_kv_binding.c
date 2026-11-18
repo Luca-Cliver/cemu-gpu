@@ -4,6 +4,7 @@
 #include "bbssd/bb.h"
 #include "backend/backend.h"
 #include "fdm_kv_receive.h"
+#include "fdm_kv_protocol.h"
 #include "fdm_kv_aggregate.h"
 #include "fdm_kv_writer.h"
 #include "fdm_kv_attention.h"
@@ -12,9 +13,202 @@
 
 static void *aggregate_worker(void *opaque);
 
+static uint64_t io_request_capacity(const FemuCtrl *ctrl)
+{
+    uint64_t capacity = 0;
+    for (uint32_t queue = 1; ctrl->sq && queue <= ctrl->nr_io_queues; queue++) {
+        if (ctrl->sq[queue]) {
+            capacity += ctrl->sq[queue]->size;
+        }
+    }
+    return capacity;
+}
+
+bool fdm_kv_queue_capacity_available(FemuCtrl *ctrl, uint32_t additional)
+{
+    uint64_t capacity = io_request_capacity(ctrl) + additional;
+    for (GList *entry = ctrl->fdm_kv_bindings; entry; entry = entry->next) {
+        const FDMKV_Binding_t *binding = entry->data;
+        if ((binding->ingress || binding->fragment_progress) &&
+            capacity > binding->ingress_command_capacity) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* 字节解码与实际 memory-write 命令布局必须一致，不能误用 MPTR。 */
+static_assert(sizeof(NvmeMemoryWriteCmd) == 64, "KV ingress command size");
+static_assert(offsetof(NvmeMemoryWriteCmd, rsvd2) == 8, "KV descriptor CDW2/3");
+static_assert(offsetof(NvmeMemoryWriteCmd, sb) == 40, "KV fragment address");
+static_assert(offsetof(NvmeMemoryWriteCmd, wl) == 48, "KV fragment bytes");
+static_assert(offsetof(NvmeMemoryWriteCmd, rsvd13) == 52, "KV transfer identity");
+static_assert(NVME_CMD_MEMORY_WRITE == 0x05, "KV ingress opcode");
+
+bool fdm_kv_ingress_prepare_locked(FDMKV_Binding_t *binding,
+    uint32_t packets, uint32_t commands, uint32_t identity_window, size_t memory_budget)
+{
+    if (!binding || !binding->buffer || !binding->fdm_ns || binding->ingress ||
+        !binding->buffer->initialized || binding->buffer->failed ||
+        binding->buffer->draining || binding->buffer->sealed ||
+        binding->buffer->input_slots < 2 || !binding->buffer->slots ||
+        binding->input_bytes > UINT32_MAX || binding->aggregate_stop ||
+        binding->aggregate_active || binding->pending_write || binding->aggregate_worker ||
+        !binding->reorder || !binding->slot_tasks || !binding->aggregate_program ||
+        !binding->aggregate_service_fn ||
+        !binding->async_aggregate ||
+        binding->buffer->last_transfer_id || binding->buffer->stats.append_commands) {
+        return false;
+    }
+    for (uint32_t index = 0; index < binding->buffer->input_slots; index++) {
+        if (binding->buffer->slots[index].state != FDM_KV_SLOT_EMPTY ||
+            binding->buffer->slots[index].dma_active) {
+            return false;
+        }
+    }
+    FDMKV_AdmissionConfig config = {
+        .identity = binding->buffer->identity,
+        .geometry = binding->buffer->layout.geometry,
+        .packets = packets,
+        .commands = commands,
+        .normal_slots = binding->buffer->input_slots - 1,
+        .identity_window = identity_window,
+        .max_packet_bytes = binding->input_bytes,
+        .memory_budget = memory_budget,
+    };
+    FDMKV_ReorderFunction aggregate = dlsym(binding->aggregate_program->shared_lib.so_handle,
+                                            "fdm_kv_aggregate_reorder_profile_v1");
+    FDMKV_RescueFunction rescue = dlsym(binding->aggregate_program->shared_lib.so_handle,
+                                        "fdm_kv_rescue_reserve_v1");
+    if (!aggregate || !rescue) {
+        return false;
+    }
+    /* 所有对象在发布 binding 和启动常驻消费者之前一次性准备。 */
+    binding->ingress = fdm_kv_ingress_create(&config, binding->fdm_ns->id,
+                                            binding->input_sb);
+    if (binding->ingress) {
+        QTAILQ_INIT(&binding->ingress_requests);
+        binding->ingress_command_capacity = commands;
+        binding->aggregate_reorder_fn = aggregate;
+        binding->rescue_reserve_fn = rescue;
+        /* 新模式常驻扫描槽状态，不再依赖旧同步路径的 background task 通知。 */
+        qatomic_set(&binding->aggregate_active, true);
+    }
+    return binding->ingress != NULL;
+}
+
+static bool ingress_read_descriptor(void *opaque, uint64_t address,
+                                     void *destination, size_t bytes)
+{
+    FemuCtrl *ctrl = opaque;
+    /* 描述由 Guest 内核 DMA 映射到主存；直接读取连续 96 字节并检查总线错误。 */
+    return pci_dma_read(&ctrl->parent_obj, address, destination, bytes) == MEMTX_OK;
+}
+
+FDMKV_IngressStep fdm_kv_ingress_step_locked(FDMKV_Binding_t *binding,
+    FDMKV_RescueEligible eligible, void *opaque, FDMKV_AdmissionInfo *granted)
+{
+    if (!binding || !binding->ingress || !granted) {
+        return FDM_KV_INGRESS_FAILED;
+    }
+    if (binding->aggregate_stop || binding->buffer->failed) {
+        fdm_kv_admission_fail(fdm_kv_ingress_admission(binding->ingress));
+        return FDM_KV_INGRESS_FAILED;
+    }
+    FDMKV_IngressStep result = fdm_kv_ingress_step(binding->ingress,
+        ingress_read_descriptor, binding->fdm_ns->ctrl, eligible, opaque, granted);
+    if (result == FDM_KV_INGRESS_FAILED) {
+        /* 描述错误属于会话错误；唤醒既有等待者，但不能据此提前释放请求。 */
+        binding->buffer->failed = 1;
+        backend_cuda_mark_host_dirty(binding->fdm_ns->backend, binding->buffer,
+                                     sizeof(*binding->buffer));
+        g_cond_broadcast(&binding->aggregate_wake);
+    }
+    return result;
+}
+
 static uint64_t aggregate_profile_clock(void)
 {
     return qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+}
+
+static bool ingress_read_payload(void *opaque, const FDMKV_AdmissionCommand *command,
+                                 uint8_t *destination, uint64_t *ready_ns)
+{
+    FDMKV_Binding_t *binding = opaque;
+    NvmeRequest *request = command->request;
+    if (!request || request->ns != binding->fdm_ns) {
+        return false;
+    }
+    const NvmeMemoryWriteCmd *wire = (const NvmeMemoryWriteCmd *)&request->cmd;
+    if (le32_to_cpu(wire->wl) != command->bytes ||
+        le64_to_cpu(wire->sb) < binding->input_sb ||
+        le64_to_cpu(wire->sb) - binding->input_sb != command->offset) {
+        return false;
+    }
+    FDM_IO_STAMP(request, dma_begin);
+    int status = dma_write_prp(binding->fdm_ns->ctrl, destination, command->bytes,
+                                le64_to_cpu(wire->prp1), le64_to_cpu(wire->prp2));
+    FDM_IO_STAMP(request, dma_end);
+    /* 失败也可能已经写入部分字节；标脏但不发布接收位图。 */
+    backend_cuda_mark_host_dirty(binding->fdm_ns->backend, destination, command->bytes);
+    if (status) {
+        request->status = NVME_DATA_TRAS_ERROR | NVME_DNR;
+        return false;
+    }
+    uint64_t start = MAX((uint64_t)clock_ns(), request->stat.expire_time);
+    if (start > INT64_MAX - command->bytes / 2) {
+        request->status = NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        return false;
+    }
+    /* 等待准入期间不能提前消耗尚未发生的 FDM 传输模型时间。 */
+    *ready_ns = start + command->bytes / 2;
+    request->stat.pcie_lat = 0;
+    request->stat.data_size = command->bytes;
+    request->stat.expire_time = *ready_ns;
+    request->stat.reqlat = *ready_ns - request->stat.stime;
+    return true;
+}
+
+FDMKV_ReceiveResult fdm_kv_ingress_receive_locked(FDMKV_Binding_t *binding,
+    uint64_t transfer_id, FDMKV_AdmissionCommand *completed)
+{
+    if (completed) {
+        *completed = (FDMKV_AdmissionCommand){0};
+    }
+    if (!binding || !binding->ingress || binding->aggregate_stop || !completed) {
+        return FDM_KV_RECEIVE_INVALID;
+    }
+    FDMKV_ReceiveResult result = fdm_kv_ingress_receive(binding->ingress, binding->buffer,
+        transfer_id, ingress_read_payload, binding, completed);
+    if (completed->handle) {
+        NvmeRequest *request = completed->request;
+        if (result == FDM_KV_RECEIVE_INVALID) {
+            if (request->status == NVME_SUCCESS) {
+                request->status = NVME_INVALID_FIELD | NVME_DNR;
+            }
+            request->cqe.n.result = 0;
+        } else {
+            request->cqe.n.result = completed->bytes;
+            if (result == FDM_KV_RECEIVE_READY) {
+                request->stat.expire_time = MAX(request->stat.expire_time,
+                    binding->buffer->slots[completed->slot].receive->max_write_ready_ns);
+                request->stat.reqlat = request->stat.expire_time - request->stat.stime;
+            }
+        }
+        if (request->fdm_io_trace.enabled) {
+            request->fdm_io_trace.input = true;
+            request->fdm_io_trace.session = binding->buffer->identity.session_id;
+            request->fdm_io_trace.model_ready = request->stat.expire_time;
+        }
+        backend_cuda_mark_host_dirty(binding->fdm_ns->backend, binding->buffer,
+                                     binding->buffer->meta_bytes);
+    }
+    if (binding->buffer->failed) {
+        g_cond_broadcast(&binding->aggregate_wake);
+    }
+    /* 接收完成不等于消费完成；这里不 complete(handle)，也不排入 NVMe CQ。 */
+    return result;
 }
 
 static bool valid_range(FemuCtrl *ctrl, const MemoryRange *range,
@@ -42,9 +236,17 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
                      const FDMKV_BindSlotsParams_t *descriptor, uint32_t bytes, Program *program)
 {
     const FDMKV_BindParams_t *wire = &descriptor->base;
-    bool multislot = bytes == sizeof(*descriptor) &&
-        le32_to_cpu(wire->version) == CEMU_FDM_KV_BIND_SLOTS_VERSION;
+    bool fragments = bytes == sizeof(FDMKV_BindFragmentParams_t) &&
+        le32_to_cpu(wire->version) == CEMU_FDM_KV_BIND_FRAGMENT_VERSION;
+    bool unordered = bytes == sizeof(FDMKV_BindIoParams_t) &&
+        le32_to_cpu(wire->version) == CEMU_FDM_KV_BIND_IO_VERSION;
+    bool multislot = fragments || unordered || (bytes == sizeof(*descriptor) &&
+        le32_to_cpu(wire->version) == CEMU_FDM_KV_BIND_SLOTS_VERSION);
     uint32_t input_slots = multislot ? le32_to_cpu(descriptor->input_slots) : 0;
+    FDMKV_IoConfig_t io = {0};
+    const FDMKV_BindFragmentParams_t *fragment_wire = (const void *)descriptor;
+    uint32_t fragment_commands = 0, fragment_completion = 0;
+    uint64_t fragment_window = 0;
     FemuCtrl *ctrl = compute_ns->ctrl;
     NvmeNamespace *meta_ns, *data_ns;
     if (ctrl->native_kv != (program != NULL) || !mrs || mrs->numr < 2 ||
@@ -53,8 +255,36 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
         (!multislot && (bytes != sizeof(*wire) ||
                        le32_to_cpu(wire->version) != CEMU_FDM_KV_BIND_VERSION)) ||
         (multislot && (!input_slots || input_slots > CEMU_FDM_KV_MAX_INPUT_SLOTS ||
-                      le32_to_cpu(descriptor->transfer_protocol) != CEMU_FDM_KV_TRANSFER_PROTOCOL))) {
+                      le32_to_cpu(descriptor->transfer_protocol) != (fragments ?
+                        CEMU_FDM_KV_TRANSFER_FRAGMENT_PROTOCOL : unordered ?
+                        CEMU_FDM_KV_TRANSFER_DESCRIPTOR_PROTOCOL : CEMU_FDM_KV_TRANSFER_PROTOCOL)))) {
         return NVME_INVALID_FIELD;
+    }
+    if (fragments) {
+        fragment_commands = le32_to_cpu(fragment_wire->max_pending_commands);
+        fragment_completion = le32_to_cpu(fragment_wire->completion_policy);
+        fragment_window = le64_to_cpu(fragment_wire->window_tokens);
+        if (!program || fragment_wire->reserved[0] || fragment_wire->reserved[1] ||
+            (fragment_completion != FDM_KV_COMPLETE_RECEIVED &&
+             fragment_completion != FDM_KV_COMPLETE_CONSUMED) ||
+            fragment_commands < input_slots || fragment_commands > 65536 ||
+            io_request_capacity(ctrl) > fragment_commands || !fragment_window ||
+            le64_to_cpu(wire->input_bytes) > UINT32_MAX ||
+            fragment_window > le64_to_cpu(wire->geometry.max_tokens)) {
+            return NVME_INVALID_FIELD;
+        }
+    }
+    if (unordered) {
+        const FDMKV_BindIoParams_t *extended = (const void *)descriptor;
+        /* v1/v2 保持接收完成语义；v3 目前只实现消费完成策略，不能静默降级。 */
+        if (!program || !fdm_kv_io_config_decode(&extended->io, sizeof(extended->io),
+                input_slots, le64_to_cpu(wire->geometry.max_tokens), &io) ||
+            io.completion_policy != FDM_KV_COMPLETE_CONSUMED ||
+            io.max_inflight_packets < input_slots ||
+            io.max_inflight_packets > 4096 || io.max_pending_commands > 65536 ||
+            io_request_capacity(ctrl) > io.max_pending_commands) {
+            return NVME_INVALID_FIELD;
+        }
     }
     if (program && (program->state != PROGRAM_STATE_ACTIVATED ||
         program->type != PROGRAM_TYPE_SHARED_LIB || program->target != PROGRAM_TARGET_HOST ||
@@ -90,6 +320,13 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
         }
     }
     FDMKV_ProfileFunction profile_fn = NULL;
+    FDMKV_FragmentFunction fragment_fn = NULL;
+    if (fragments) {
+        fragment_fn = dlsym(program->shared_lib.so_handle, "fdm_kv_aggregate_fragment_v1");
+        if (!fragment_fn) {
+            return NVME_INVALID_PROGRAM_DATA;
+        }
+    }
     if (program && g_strcmp0(g_getenv("CEMU_FDM_AGGREGATE_PROFILE"), "1") == 0) {
         const char *trace = g_getenv("CEMU_FDM_IO_TRACE");
         profile_fn = dlsym(program->shared_lib.so_handle, "fdm_kv_aggregate_profile_v1");
@@ -168,8 +405,12 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
         .nand_channels = nand->nchs,
         .block_pages = nand->pgs_per_blk,
         .batch_pages = le32_to_cpu(wire->batch_pages),
+        .reorder_window_tokens = io.reorder_window_tokens,
+        .fragment_window_tokens = fragment_window,
     };
     FDMKV_Binding_t *binding = g_new0(FDMKV_Binding_t, 1);
+    params.reorder = unordered ? &binding->reorder : NULL;
+    params.fragment_progress = fragments ? &binding->fragment_progress : NULL;
     if (!fdm_kv_buffer_init(&params, &binding->buffer)) {
         g_free(binding);
         g_mutex_unlock(&fdm_state->fdm_kv_lock);
@@ -182,14 +423,37 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
     binding->aggregate_program = program;
     binding->aggregate_profile_fn = profile_fn;
     binding->aggregate_service_fn = service_fn;
+    binding->aggregate_fragment_fn = fragment_fn;
+    binding->fragment_completion_policy = fragment_completion;
     binding->input_sb = mrs->mr[CEMU_FDM_KV_DATA_MR].sb;
     binding->input_bytes = params.input_bytes;
     binding->async_aggregate = program && g_strcmp0(g_getenv("CEMU_FDM_ASYNC_AGGREGATE"), "1") == 0;
     g_cond_init(&binding->aggregate_wake);
-    if (program && !fdm_kv_writer_create(binding)) {
+    g_mutex_init(&binding->fragment_rx_lock);
+    if (binding->async_aggregate) {
+        if (input_slots) {
+            binding->slot_tasks = g_new0(FDMKV_SlotTask_t, input_slots);
+        } else {
+            binding->aggregate_request = g_new0(NvmeRequest, 1);
+        }
+    }
+    bool prepared = !unordered || fdm_kv_ingress_prepare_locked(binding,
+        io.max_inflight_packets, io.max_pending_commands, io.max_pending_commands,
+        64 * 1024 * 1024);
+    if (fragments) {
+        QTAILQ_INIT(&binding->ingress_requests);
+        binding->ingress_command_capacity = fragment_commands;
+        qatomic_set(&binding->aggregate_active, true);
+    }
+    if (!prepared || (program && !fdm_kv_writer_create(binding))) {
         binding->buffer->initialized = 0;
         backend_cuda_mark_host_dirty(meta_ns->backend, params.meta_addr, params.meta_bytes);
+        bool released = fdm_kv_ingress_destroy(binding->ingress);
+        g_assert(released);
+        g_free(binding->slot_tasks);
+        g_free(binding->aggregate_request);
         g_cond_clear(&binding->aggregate_wake);
+        g_mutex_clear(&binding->fragment_rx_lock);
         g_free(binding);
         g_mutex_unlock(&fdm_state->fdm_kv_lock);
         g_rw_lock_writer_unlock(&fdm_state->fdm_kv_binding_lock);
@@ -206,11 +470,6 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
         qatomic_inc(&program->fdm_kv_users);
     }
     if (binding->async_aggregate) {
-        if (input_slots) {
-            binding->slot_tasks = g_new0(FDMKV_SlotTask_t, input_slots);
-        } else {
-            binding->aggregate_request = g_new0(NvmeRequest, 1);
-        }
         binding->aggregate_worker = g_thread_new("fdm-kv-aggregate", aggregate_worker, binding);
         femu_log("FDM KV aggregation mode=%s, input_slots=%u, idle_poll_us=%u\n",
                  service_fn ? "poll-service-v1" : "notify", input_slots ? input_slots : 1,
@@ -269,8 +528,11 @@ static bool unbind_buffer(MemoryRangeSet *mrs, bool cancel)
     MemoryNamespace *fdm_state = binding->fdm_ns->private;
     g_rw_lock_writer_lock(&fdm_state->fdm_kv_binding_lock);
     g_mutex_lock(&fdm_state->fdm_kv_lock);
-    if (mrs->in_use != 1 || (!cancel && (slots_busy_locked(binding) ||
-        binding->pending_write || binding->aggregate_active ||
+    /* cancel 也不能越过新协议的 DMA／命令引用；先由请求清理路径排空。 */
+    FDMKV_AdmissionStats admission = fdm_kv_admission_stats(
+        fdm_kv_ingress_admission(binding->ingress));
+    if (admission.packets || admission.commands || binding->ingress_request_count || mrs->in_use != 1 || (!cancel && (slots_busy_locked(binding) ||
+        binding->pending_write || (!binding->ingress && !binding->fragment_progress && binding->aggregate_active) ||
         binding->buffer->stats.inflight_blocks || binding->buffer->leases ||
         (binding->writer && !binding->buffer->failed &&
          (binding->buffer->stats.staged_pages ||
@@ -318,6 +580,9 @@ static bool unbind_buffer(MemoryRangeSet *mrs, bool cancel)
         g_free(binding->aggregate_request);
     }
     g_cond_clear(&binding->aggregate_wake);
+    g_mutex_clear(&binding->fragment_rx_lock);
+    bool ingress_released = fdm_kv_ingress_destroy(binding->ingress);
+    g_assert(ingress_released);
     g_free(binding);
     g_mutex_unlock(&fdm_state->fdm_kv_lock);
     g_rw_lock_writer_unlock(&fdm_state->fdm_kv_binding_lock);
@@ -645,6 +910,8 @@ static FDMKV_ServiceResult aggregate_service_step(void *opaque,
     FDMKV_ServiceResult result = FDM_KV_SERVICE_IDLE;
     if (binding->aggregate_stop) {
         result = FDM_KV_SERVICE_STOP;
+    } else if (binding->ingress || binding->fragment_progress) {
+        result = fdm_kv_consume_step_locked(binding, clock_ns());
     } else if (!binding->slot_tasks) {
         result = aggregate_step_locked(binding, service_step);
     } else {
@@ -757,6 +1024,11 @@ bool fdm_kv_input_busy(FemuCtrl *ctrl, const NvmeCmd *command)
     MemoryNamespace *memory = ns->private;
     g_rw_lock_reader_lock(&memory->fdm_kv_binding_lock);
     FDMKV_Binding_t *binding = memory->fdm_kv_binding;
+    if (binding && (binding->ingress || binding->fragment_progress)) {
+        /* 新协议在有界准入区接管，不能沿用旧路径在 SQ 头等 input 空槽。 */
+        g_rw_lock_reader_unlock(&memory->fdm_kv_binding_lock);
+        return false;
+    }
     const NvmeMemoryWriteCmd *write = (const void *)command;
     uint64_t offset = le64_to_cpu(write->sb);
     bool busy = binding && qatomic_read(&binding->aggregate_active) &&

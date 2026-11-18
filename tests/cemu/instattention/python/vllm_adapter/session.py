@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -175,7 +176,9 @@ class Session:
                 c.fdm_directory, c.meta_bytes, c.data_bytes,
                 control_path=c.control_path, namespace_path=c.namespace_path,
                 aggregate_program=c.aggregate_program, batch_pages=c.batch_pages,
-                profiler=self.profiler))
+                profiler=self.profiler,
+                input_slots=2 if (os.getenv("CEMU_FDM_KV_PROTOCOL", "legacy") == "fragment" or
+                                  os.getenv("CEMU_FDM_IO_MODE", "sync") == "async") else 0))
             self._fdm_files = tuple(Path(region.path) for region in self.store.ranges)
             layout = SparfKvCacheLayout(KvLayoutConfig(
                 self.layers, c.max_tokens, c.request_capacity, self.kv_heads, self.head_dim, np.float16))

@@ -65,6 +65,52 @@ class FlexgenInputSlotsTest(unittest.TestCase):
                                         8 * 1024**3 - aligned(width))
                 self.assertLess(data + 128 * 1024**2 + 256 * 1024**2, 16 * 1024**3)
 
+    def test_async_guest_selects_uring_and_two_slots(self):
+        script = Path(__file__).resolve().parents[4] / "femu-scripts/flexgen-b8-guest-test.sh"
+        prefix = script.read_text().split("stack_trace=", 1)[0]
+        result = subprocess.run(["bash", "-c", prefix +
+            '\nprintf "%s %s" "$CEMU_IO_BACKEND" "$CEMU_FLEXGEN_FDM_INPUT_SLOTS"'],
+            env=dict(os.environ, CEMU_FDM_IO_MODE="async", CEMU_IO_BACKEND="ioctl",
+                     CEMU_FLEXGEN_BATCH_SIZE="8", CEMU_FLEXGEN_MICROBATCH_SIZE="4",
+                     CEMU_FLEXGEN_DECODE_STEPS="16", CEMU_FLEXGEN_DEVICE_PROFILE="b8-p1024-d16"),
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "uring 2")
+
+    def test_guest_trace_recorder_matches_io_mode(self):
+        script = Path(__file__).resolve().parents[4] / "femu-scripts/flexgen-b8-guest-test.sh"
+        selection = "trace_command=()" + script.read_text().split("trace_command=()", 1)[1].split(
+            '"${trace_command[@]}" python3', 1)[0]
+        for mode in ("sync", "async"):
+            for enabled in ("0", "1"):
+                with self.subTest(mode=mode, enabled=enabled):
+                    result = subprocess.run(["bash", "-eu", "-c", selection +
+                        '\nprintf "%s\\n%s\\n" "${trace_command[*]}" "${CEMU_URING_TRACE:-}"'],
+                        env=dict(os.environ, CEMU_FDM_IO_MODE=mode, stack_trace=enabled,
+                                 run="/tmp/trace-test", CEMU_URING_TRACE="stale"),
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    recorder, uring = result.stdout.splitlines()
+                    self.assertEqual(bool(recorder), mode == "sync" and enabled == "1")
+                    self.assertEqual(uring, "/tmp/trace-test/uring"
+                                     if mode == "async" and enabled == "1" else "")
+
+    def test_async_guest_full_geometry_capacity(self):
+        script = Path(__file__).resolve().parents[4] / "femu-scripts/flexgen-b8-guest-test.sh"
+        prefix = script.read_text().split("stack_trace=", 1)[0]
+        result = subprocess.run(["bash", "-c", prefix +
+            '\nprintf "%s %s %s" "$CEMU_FLEXGEN_FDM_INPUT_BYTES" '
+            '"$CEMU_FLEXGEN_FDM_DATA_BYTES" "$CEMU_FLEXGEN_FDM_META_BYTES"'],
+            env=dict(os.environ, CEMU_FDM_IO_MODE="async", CEMU_FLEXGEN_BATCH_SIZE="8",
+                     CEMU_FLEXGEN_MICROBATCH_SIZE="4", CEMU_FLEXGEN_DECODE_STEPS="16",
+                     CEMU_FLEXGEN_DEVICE_PROFILE="b8-p1024-d16"), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        width, data, meta = map(int, result.stdout.split())
+        pool_bytes = 8 * 40 * 40 * (2 * 65 + 5 * 16) * 4096
+        self.assertGreaterEqual(data - ((2 * width + 4095) // 4096 * 4096), pool_bytes)
+        self.assertEqual(meta, 256 * 1024**2)
+        self.assertLess(data + meta + 256 * 1024**2, 16 * 1024**3)
+
 
 if __name__ == "__main__":
     unittest.main()

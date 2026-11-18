@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <vector>
 #include <linux/nvme_ioctl.h>
 #include <sys/types.h>
@@ -33,8 +35,50 @@ UringNvmeRequest uring_submit_nvme(int descriptor, const nvme_passthru_cmd &comm
                                   std::vector<std::uint8_t> payload);
 std::size_t uring_wait_any(const std::vector<UringNvmeRequest> &requests);
 
+class UringWriteRequest {
+public:
+    UringWriteRequest(std::shared_future<NvmeCompletion> completion, std::size_t size);
+    bool done() const;
+    std::size_t result() const;
+
+private:
+    std::shared_future<NvmeCompletion> completion_;
+    std::size_t size_;
+};
+
+// prefix_bytes 只调整源布局，不启用片段协议；默认为旧路径的页对齐提交地址。
+UringWriteRequest uring_submit_write(int descriptor, const void *data, std::size_t size,
+                                    std::uint64_t offset, std::size_t prefix_bytes = 0);
+
+class UringWriteQueue {
+public:
+    UringWriteQueue(std::size_t max_requests, std::size_t max_bytes);
+    ~UringWriteQueue();
+    UringWriteQueue(const UringWriteQueue &) = delete;
+    UringWriteQueue &operator=(const UringWriteQueue &) = delete;
+    void submit(int descriptor, const void *data, std::size_t size, std::uint64_t offset,
+                std::size_t prefix_bytes = 0);
+    void reap();
+    void drain();
+
+private:
+    struct Pending {
+        UringWriteRequest request;
+        std::size_t bytes;
+    };
+    void reap_locked();
+    void wait_locked();
+    std::mutex mutex_;
+    std::deque<Pending> pending_;
+    std::exception_ptr failure_;
+    std::size_t bytes_ = 0;
+    const std::size_t max_requests_;
+    const std::size_t max_bytes_;
+};
+
 bool use_io_uring();
 bool io_uring_available();
+void uring_flush_trace() noexcept;
 int uring_execute(int descriptor, nvme_passthru_cmd &command);
 ssize_t uring_read(int descriptor, void *data, std::size_t size, std::uint64_t offset);
 ssize_t uring_write(int descriptor, const void *data, std::size_t size, std::uint64_t offset);

@@ -47,6 +47,43 @@ def new_store(module, **kwargs):
 
 
 class FdmBindingClientTest(unittest.TestCase):
+    def test_async_binding_and_completion_polling(self):
+        client = Mock()
+        with patch.dict(os.environ, CEMU_FDM_IO_MODE="async", CEMU_IO_BACKEND="uring",
+                        CEMU_FDM_MAX_INFLIGHT="3"):
+            store = new_store(store_module(Mock(return_value=client)), input_slots=2).open()
+        descriptor = client.bind_fdm_kv_buffer.call_args.args[0]
+        self.assertEqual(len(descriptor), 120)
+        self.assertEqual(struct.unpack_from("<I", descriptor, 4)[0], 3)
+        self.assertEqual(struct.unpack_from("<2I6IQ", descriptor, 80),
+                         (2, 2, 2, 0, 3, 65536, 1, 96, 32))
+        client.create_memory_ranges.assert_called_once_with(store.ranges, pinned=True)
+        store.check_ready()
+        client.poll_writes.assert_called_once()
+        store.flush()
+        client.drain_writes.assert_called_once()
+        store.close()
+
+    def test_async_configuration_does_not_silently_fall_back(self):
+        for slots, backend, depth in ((0, "uring", "2"), (2, "ioctl", "2"),
+                                      (2, "uring", "1"), (2, "uring", "4097")):
+            with self.subTest(slots=slots, backend=backend, depth=depth):
+                with patch.dict(os.environ, CEMU_FDM_IO_MODE="async", CEMU_IO_BACKEND=backend,
+                                CEMU_FDM_MAX_INFLIGHT=depth), self.assertRaises(ValueError):
+                    new_store(store_module(Mock()), input_slots=slots)
+
+    def test_async_completion_error_still_closes_client(self):
+        client = Mock()
+        with patch.dict(os.environ, CEMU_FDM_IO_MODE="async", CEMU_IO_BACKEND="uring"):
+            store = new_store(store_module(Mock(return_value=client)), input_slots=2).open()
+        client.release_memory_ranges.side_effect = RuntimeError("completion failed")
+        client.memory_range_count = 0
+        with self.assertRaisesRegex(RuntimeError, "completion failed"):
+            store.close()
+        client.close.assert_called_once()
+        self.assertFalse(store.registered)
+        self.assertIsNone(store._client)
+
     def test_tagged_binding_uses_pinned_mrs_and_versioned_descriptor(self):
         client = Mock()
         store = new_store(store_module(Mock(return_value=client)), input_slots=2).open()
@@ -691,7 +728,8 @@ class FdmBindingDeviceTest(unittest.TestCase):
         subprocess.run([
             "cc", "-std=c11", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
             str(ROOT / "tests/cemu/kernel/fdm_kv_aggregate.c"),
-            str(ROOT / "hw/femu/fdm_kv_layout.c"), "-o", str(library),
+            str(ROOT / "hw/femu/fdm_kv_layout.c"),
+            str(ROOT / "hw/femu/fdm_kv_fragment.c"), "-o", str(library),
         ], check=True, timeout=60)
         payload = str(library).encode() + b"\0fdm_kv_aggregate\0"
         self.call(1, 0x22, (1 | (2 << 16), len(payload), 0, 0, len(payload), 0),
@@ -903,7 +941,7 @@ class FdmBindingDeviceTest(unittest.TestCase):
         self.assertGreaterEqual(deadline, self.clock())
         self.device.command(f"clock_set {deadline}")
 
-    def snapshot(self, frozen=False):
+    def snapshot(self, frozen=False, meta_base=None):
         address = DATA + 256 * 1024
         prp_list = DATA + 384 * 1024
         length = 65536
@@ -922,7 +960,7 @@ class FdmBindingDeviceTest(unittest.TestCase):
             self.assertEqual(self.wait_completion(command_id), (0, length))
         memory = self.device.read(address, length)
         self.assertEqual(struct.unpack_from("<2I", memory), (4, 424))
-        base = struct.unpack_from("<Q", memory, 352)[0] - 424
+        base = meta_base if meta_base is not None else struct.unpack_from("<Q", memory, 352)[0] - 424
         head_offset, page_offset, block_offset, hash_offset, writeback_offset = (
             pointer - base for pointer in struct.unpack_from("<5Q", memory, 200))
         pool_pages, free_page, free_pages, hash_size, domains, channels, block_pages = \
@@ -1093,6 +1131,379 @@ class FdmBindingDeviceTest(unittest.TestCase):
                 previous, first = first, struct.unpack_from("<I", page, 44)[0]
             self.assertEqual((previous, first), (last, 0))
         self.assertEqual(actual_queued, queued)
+
+    def start_unordered_writer(self, directory, window=32, fragments=False):
+        with patch.dict(os.environ, {"CEMU_FDM_AGGREGATE_MODE": "poll",
+                                     "CEMU_FDM_ASYNC_AGGREGATE": "1"}):
+            self.device = NativeQtest(directory, CONFIG,
+                                      cuda=os.environ.get("CEMU_NATIVE_QTEST_CUDA") == "1")
+        self.addCleanup(self.device.close)
+        self.load_aggregate(directory)
+        store = new_store(store_module(Mock()), input_slots=2)
+        wire = bytearray(store._binding_descriptor())
+        struct.pack_into("<I", wire, 4, 4 if fragments else 3)
+        struct.pack_into("<I", wire, 84, 3 if fragments else 2)
+        wire += (struct.pack("<2I3Q", 2, 32, window, 0, 0) if fragments else
+                 struct.pack("<6IQ", 2, 0, 4, 32, 1, 96, window))
+        self.unordered_wire = bytes(wire)
+        rsid = self.create()
+        self.call(0, 0x21, (2 | (rsid << 16), len(wire), 1, 0, 0, 0), payload=wire)
+        self.unordered_base = struct.unpack_from("<Q", self.snapshot().memory, 352)[0] - 424
+        self.unordered_address = 4 * 1024 * 1024
+        return store, rsid
+
+    def test_fragment_public_bind_prp_consume_and_reset(self):
+        for completion in (1, 2):
+            with self.subTest(completion=completion):
+                self.completions = {}
+                directory = Path(self.writer_directory("fdm-fragment-public-"))
+                with patch.dict(os.environ, {"CEMU_FDM_AGGREGATE_MODE": "poll",
+                                             "CEMU_FDM_ASYNC_AGGREGATE": "1",
+                                             "CEMU_FDM_SLOT_TRACE": str(directory / "slots.jsonl")}):
+                    self.device = NativeQtest(directory, CONFIG)
+                self.addCleanup(self.device.close)
+                self.load_aggregate(directory)
+                store = new_store(store_module(Mock()), input_slots=2)
+                wire = bytearray(store._binding_descriptor())
+                struct.pack_into("<I", wire, 4, 4)
+                struct.pack_into("<I", wire, 84, 3)
+                wire += struct.pack("<2I3Q", completion, 32, 32, 0, 0)
+                rsid = self.create()
+                for offset, value in ((88, 0), (92, 1), (96, 0), (104, 1)):
+                    invalid = bytearray(wire)
+                    struct.pack_into("<I", invalid, offset, value)
+                    self.call(0, 0x21, (2 | (rsid << 16), len(invalid), 1, 0, 0, 0),
+                              payload=invalid, rejected=True)
+                self.call(0, 0x21, (2 | (rsid << 16), len(wire), 1, 0, 0, 0), payload=wire)
+                snapshot = self.snapshot()
+                self.assertEqual(snapshot.failed, 0)
+                payload = self.kv_packet(store, 1, 0, 16)[512:]
+                pending = []
+                # 倒序发送 V/K 片段；每条命令只有标准地址/长度/PRP，没有包标签。
+                for ordinal, offset in enumerate(reversed(range(0, len(payload), 2048))):
+                    data = payload[offset:offset + 2048]
+                    header = struct.pack("<4I6Q8I", 0x31464b46, 1, 512, 1,
+                        store.session_id, 1, len(payload), offset, len(data), 0,
+                        0, 0, 0, store.heads, 16, 1, 128, 2).ljust(512, b"\0")
+                    address = 4 * 1024 * 1024 + ordinal * 8192
+                    self.device.write(address + 3584, header)
+                    self.device.write(address + 4096, data)
+                    length = 512 + len(data)
+                    self.device.submit(1, 5, (65536, 0, length, 0, 0, 0), namespace=2,
+                        prp1=address + 3584, prp2=address + 4096)
+                    pending.append((self.device.cid, length))
+                for command, length in pending:
+                    self.assertEqual(self.wait_completion(command), (0, length), self.device.read_log())
+                snapshot = self.await_snapshot(lambda state: all(head[0] == 16 for head in state.heads))
+                self.assertEqual(snapshot.stats.append_commands, len(pending))
+                self.assertEqual(snapshot.stats.appended_head_tokens, 32)
+                self.verify_resident(snapshot)
+                self.fragment_drain(store)
+                drained = self.snapshot()
+                self.assertEqual((drained.sealed, drained.failed), (1, 0))
+                self.assertEqual((drained.stats.staged_pages, drained.stats.inflight_blocks), (0, 0))
+                self.delete(rsid)
+                self.verify_flash(store, 16)
+                analyzer = ROOT / "tests/cemu/instattention/experiments/analyze_fdm_fragments.py"
+                subprocess.run([sys.executable, str(analyzer), str(directory / "slots.jsonl"),
+                                "--output", str(directory / "slots-summary.json"), "--require-complete"],
+                               check=True, stdout=subprocess.DEVNULL)
+                report = json.loads((directory / "slots-summary.json").read_text())
+                self.assertEqual(report["append_commands"], len(pending))
+                self.assertEqual(report["drain_commands"], 1)
+                self.device.initialize()
+                self.completions.clear()
+                self.assertIsNone(self.device.completion(1))
+                self.create()
+
+    def fragment_drain(self, store, rejected=False):
+        header = struct.pack("<4I2Q", 0x31464b46, 1, 512, 2,
+                             store.session_id, store.generation).ljust(512, b"\0")
+        return self.call(1, 5, (65536, 0, 512, 0, 0, 0), namespace=2,
+                         payload=header, rejected=rejected)
+
+    def test_fragment_drain_rejects_unpaired_kv(self):
+        directory = self.writer_directory("fdm-fragment-hole-")
+        store, rsid = self.start_unordered_writer(directory, fragments=True)
+        payload = self.kv_packet(store, 1, 0, 1)[512:]
+        half = len(payload) // 2
+        header = struct.pack("<4I6Q8I", 0x31464b46, 1, 512, 1,
+            store.session_id, store.generation, len(payload), 0, half, 0,
+            0, 0, 0, store.heads, 1, 1, 128, 2).ljust(512, b"\0")
+        self.call(1, 5, (65536, 0, half + 512, 0, 0, 0), namespace=2,
+                  payload=header + payload[:half])
+        self.fragment_drain(store, rejected=True)
+        self.assertEqual(self.snapshot().failed, 1)
+        self.delete(rsid)
+
+    def unordered_descriptor(self, packet, transfer, **overrides):
+        fields = struct.unpack_from("<4I5Q4IQ2I", packet)
+        values = dict(operation=fields[3], session=fields[4], generation=fields[5],
+                      transfer=transfer, request=fields[6], wire_bytes=fields[7],
+                      token=fields[13], batch=fields[9], layer=fields[10],
+                      head=fields[11], heads=fields[12], count=fields[14],
+                      batches=(1 if fields[3] == 1 else 0))
+        values.update(overrides)
+        wire = struct.pack("<4I6Q6IQ", 0x31414b46, 1, 96, values["operation"],
+                           values["session"], values["generation"], values["transfer"],
+                           values["request"], values["wire_bytes"], values["token"],
+                           values["batch"], values["layer"], values["head"],
+                           values["heads"], values["count"], values["batches"], 0)
+        address = self.unordered_address
+        self.unordered_address += 4096
+        self.device.write(address, wire)
+        return address
+
+    def unordered_fragment(self, packet, transfer, descriptor, offset, size):
+        payload = packet[offset:offset + size]
+        self.assertTrue(payload and len(payload) <= 4096)
+        address = self.unordered_address
+        self.unordered_address += 4096
+        self.device.write(address, payload)
+        self.device.submit(1, 5, (65536 + offset, 0, len(payload), transfer, 0, len(packet)),
+                           namespace=2, prp1=address, command2=descriptor)
+        return self.device.cid
+
+    def unordered_packet(self, packet, transfer, descriptor, offset=0):
+        pending = []
+        for position in range(offset, len(packet), 4096):
+            pending.append((self.unordered_fragment(packet, transfer, descriptor, position, 4096),
+                            min(4096, len(packet) - position)))
+        for command, length in pending:
+            self.assertEqual(self.wait_completion(command), (0, length), self.device.read_log())
+
+    def unordered_snapshot(self):
+        return self.snapshot(meta_base=self.unordered_base)
+
+    def test_unordered_public_bind_dma_aggregate_drain_and_flash(self):
+        directory = self.writer_directory("fdm-unordered-public-")
+        store, rsid = self.start_unordered_writer(directory)
+        later = self.kv_packet(store, 2, 16, 16)
+        descriptor = self.unordered_descriptor(later, 2)
+        self.unordered_packet(later, 2, descriptor)
+        snapshot = self.unordered_snapshot()
+        self.assertEqual([head[0] for head in snapshot.heads], [0, 0])
+        self.assertEqual(snapshot.stats.append_commands, 1)
+        first = self.kv_packet(store, 1, 0, 16)
+        descriptor = self.unordered_descriptor(first, 1)
+        for offset in range(512, len(first), 4096):
+            command = self.unordered_fragment(first, 1, descriptor, offset, 4096)
+            self.assertEqual(self.wait_completion(command), (0, min(4096, len(first) - offset)))
+        snapshot = self.unordered_snapshot()
+        self.assertEqual(snapshot.stats.append_commands, 1)
+        final = self.unordered_fragment(first, 1, descriptor, 0, 512)
+        self.assertEqual(self.wait_completion(final), (0, 512))
+        snapshot = self.unordered_snapshot()
+        self.assertEqual([head[0] for head in snapshot.heads], [32, 32])
+        self.assertEqual(snapshot.stats.append_commands, 2)
+        drain = self.drain_packet(store, 3)
+        self.unordered_packet(drain, 3, self.unordered_descriptor(drain, 3))
+        snapshot = self.unordered_snapshot()
+        self.assertEqual((snapshot.sealed, snapshot.failed, snapshot.stats.staged_pages,
+                          snapshot.stats.inflight_blocks), (1, 0, 0, 0))
+        self.assertEqual(snapshot.free_pages, snapshot.pool_pages)
+        self.assertEqual([head[:4] for head in snapshot.heads], [(32, 32, 32, 32)] * 2)
+        self.delete(rsid)
+        self.verify_flash(store, 32)
+
+    def test_unordered_exec_before_kv_q_mean_and_generation_reuse(self):
+        self.run_unordered_attention()
+
+    def test_fragment_exec_before_kv_q_mean_and_generation_reuse(self):
+        self.run_unordered_attention(fragments=True)
+
+    def test_unordered_reset_while_attention_waits_for_q(self):
+        self.run_unordered_attention(reset=True)
+
+    def run_unordered_attention(self, reset=False, fragments=False):
+        from cemu_flexgen.kv_layout import KvLayoutConfig, SparfKvCacheLayout
+        from cemu_flexgen.sparf_workflow_abi import SPARF_WORKFLOW_COMMAND
+
+        directory = self.writer_directory("fdm-async-exec-")
+        store, rsid = self.start_unordered_writer(directory, fragments=fragments)
+        cuda = os.environ.get("CEMU_NATIVE_QTEST_CUDA") == "1"
+        kernel = ROOT / "tests/cemu/build/sparf_attention_devptr.so" if cuda else Path(directory) / "attention.so"
+        if not cuda:
+            subprocess.run(["c++", "-shared", "-fPIC", "-O2", "-std=c++17",
+                str(ROOT / "tests/cemu/kernel/sparf_attention.cc"), "-o", str(kernel)], check=True)
+        program = str(kernel).encode() + b"\0sparf_attention\0"
+        self.call(1, 0x22, (2 | (2 << 16) | (int(cuda) << 29), len(program), 0, 0, len(program), 0), payload=program)
+        self.call(0, 0x23, (2 | (1 << 16), 0, 0, 0, 0, 0))
+        offsets = [4 * 1024**2 + index * 4096 for index in range(11)]
+        attention = self.create([(2, 4096, offset) for offset in offsets])
+        self.device.submit(0, 0x21, (3 | (attention << 16), 0, 0, 0, 0, 0), namespace=3, prp1=0)
+        self.assertEqual(self.device.wait(0)[0], 0)
+        store.registered = True
+        layout = SparfKvCacheLayout(KvLayoutConfig(1, 32, 1, 2, 128, np.float16))
+        metadata = store.pack_workflow(layout, 0, 2, 2, 1, 1, 0,
+            approximate_runtime_ns=1000, exact_qk_runtime_ns=1000, pv_runtime_ns=1000)
+
+        other_offsets = [offset + 65536 for offset in offsets]
+        other_attention = self.create([(2, 4096, offset) for offset in other_offsets])
+        self.device.submit(0, 0x21, (3 | (other_attention << 16), 0, 0, 0, 0, 0), namespace=3, prp1=0)
+        self.assertEqual(self.device.wait(0)[0], 0)
+        slots = ((attention, offsets), (other_attention, other_offsets))
+        for iteration, (generation, (attention, offsets)) in enumerate(
+                (generation, slot) for generation in (1, 2) for slot in slots):
+            self.device.write(DATA, metadata)
+            self.device.submit(1, 1, (SPARF_WORKFLOW_COMMAND & 0xffffffff,
+                SPARF_WORKFLOW_COMMAND >> 32, generation, 0, 0, 0), namespace=3,
+                command2=2 | (attention << 16), command4=len(metadata))
+            execute = self.device.cid
+            self.device.command("clock_step 1000000")
+            time.sleep(0.02)
+            self.assert_pending(execute)
+            if reset:
+                self.device.initialize()
+                self.completions.clear()
+                self.assertIsNone(self.device.completion(1))
+                for selected, _ in slots:
+                    self.call(0, 0x21, (1 | (selected << 16), 0, 0, 0, 0, 0))
+                return
+            if iteration == 0:
+                tokens = 3 if fragments else 2
+                keys = np.zeros((tokens, 2, 128), dtype=np.float16)
+                values = np.ones_like(keys)
+                if fragments:
+                    values[2] = 100  # accepted 跳过目标 2，第三个 token 不能参与前缀计算。
+                payload = keys.transpose(1, 0, 2).tobytes() + values.transpose(1, 0, 2).tobytes()
+                packet = struct.pack("<4I5Q4IQ2I", 0x31564b46, 2, 512, 1,
+                    store.session_id, store.generation, 1, 512 + len(payload), len(payload),
+                    0, 0, 0, 2, 0, 2, 1).ljust(512, b"\0") + payload
+                if fragments:
+                    kind_bytes = keys.nbytes
+                    for offset in (kind_bytes, 0):
+                        header = struct.pack("<4I6Q8I", 0x31464b46, 1, 512, 1,
+                            store.session_id, store.generation, len(payload), offset, kind_bytes, 0,
+                            0, 0, 0, 2, tokens, 1, 128, 2).ljust(512, b"\0")
+                        self.call(1, 5, (65536, 0, 512 + kind_bytes, 0, 0, 0), namespace=2,
+                                  payload=header + payload[offset:offset + kind_bytes])
+                else:
+                    self.unordered_packet(packet, 1, self.unordered_descriptor(packet, 1))
+
+            for role in (0, 4):
+                values = np.full((1, 2, 128), generation if role == 4 else 0, np.float16)
+                wire = (struct.pack("<IIQQII", 0x31494146, 1, generation, values.nbytes, role, 0)
+                        .ljust(512, b"\0") + values.tobytes()).ljust(4096, b"\0")
+                # 首片最后到；旧代次 MR 内容不能让 EXEC 提前通过。
+                for start in reversed(range(0, 4096, 512)):
+                    self.call(1, 5, (offsets[role] + start, 0, 512, 0, 0, 0),
+                              namespace=2, payload=wire[start:start + 512])
+                if role == 0:
+                    self.device.command("clock_step 10000000")
+                    time.sleep(0.02)
+                    self.assert_pending(execute)
+            self.assertEqual(self.wait_completion(execute), (0, 256))
+            self.call(1, 2, (offsets[9], 0, 512, 0, 0, 0), namespace=2)
+            output = np.frombuffer(self.device.read(DATA, 512), np.float16)
+            np.testing.assert_allclose(output, (1 + generation) / 2, atol=0.002, rtol=0)
+        # 代次 3 不能接受旧代次 2；错误必须停止该 MRS，而不是读旧 Q。
+        stale = struct.pack("<IIQQII", 0x31494146, 1, 2, 512, 0, 0).ljust(4096, b"\0")
+        self.call(1, 5, (offsets[0], 0, 4096, 0, 0, 0), namespace=2, payload=stale, rejected=True)
+        for attention, _ in slots:
+            self.call(0, 0x21, (1 | (attention << 16), 0, 0, 0, 0, 0))
+        if fragments:
+            self.fragment_drain(store)
+            self.assertEqual(self.snapshot().sealed, 1)
+            self.delete(rsid)
+            return
+        drain = self.drain_packet(store, 2)
+        self.unordered_packet(drain, 2, self.unordered_descriptor(drain, 2))
+        self.delete(rsid)
+
+    def test_unordered_public_rescue_descriptor_and_reset(self):
+        directory = self.writer_directory("fdm-unordered-rescue-")
+        store, rsid = self.start_unordered_writer(directory)
+        later = self.kv_packet(store, 2, 16, 16)
+        descriptor = self.unordered_descriptor(later, 2)
+        command = self.unordered_fragment(later, 2, descriptor, 0, 512)
+        self.assertEqual(self.wait_completion(command), (0, 512))
+        first = self.kv_packet(store, 1, 0, 16)
+        self.unordered_packet(first, 1, self.unordered_descriptor(first, 1))
+        self.assertEqual([head[0] for head in self.unordered_snapshot().heads], [16, 16])
+        self.unordered_packet(later, 2, descriptor, 512)
+        self.assertEqual([head[0] for head in self.unordered_snapshot().heads], [32, 32])
+        drain = self.drain_packet(store, 3)
+        self.unordered_packet(drain, 3, self.unordered_descriptor(drain, 3))
+        self.delete(rsid)
+        # 重置后沿旧协议创建绑定，确认新模式的线程／引用没有污染旧同步路径。
+        self.device.initialize()
+        self.completions.clear()
+        self.wire = new_store(store_module(Mock()))._binding_descriptor()
+        rsid = self.create()
+        self.bind(rsid, program=1)
+        self.delete(rsid)
+
+    def test_unordered_public_bind_validation_is_transactional(self):
+        directory = self.writer_directory("fdm-unordered-bind-errors-")
+        _, rsid = self.start_unordered_writer(directory)
+        self.delete(rsid)
+        for offset, value in ((4, 4), (80, 1), (84, 1), (88, 1), (92, 1),
+                              (96, 1), (96, 4097), (100, 3), (100, 8), (100, 65537),
+                              (104, 0), (108, 0), (112, 0), (112, 33)):
+            with self.subTest(offset=offset, value=value):
+                rsid = self.create()
+                wire = bytearray(self.unordered_wire)
+                struct.pack_into("<I", wire, offset, value)
+                self.call(0, 0x21, (2 | (rsid << 16), 120, 1, 0, 0, 0),
+                          payload=wire, rejected=True)
+                self.call(0, 0x21, (2 | (rsid << 16), 120, 1, 0, 0, 0),
+                          payload=self.unordered_wire)
+                self.delete(rsid)
+
+    def test_unordered_public_queue_growth_and_inflight_reset(self):
+        directory = self.writer_directory("fdm-unordered-queues-")
+        store, rsid = self.start_unordered_writer(directory, window=1)
+        self.call(0, 1, (0x001f0002, 0x10001, 0, 0, 0, 0), namespace=0,
+                  expected_status=0x4102)
+        self.call(0, 1, (0x000f0002, 0x10001, 0, 0, 0, 0), namespace=0)
+        self.call(0, 0, (2, 0, 0, 0, 0, 0), namespace=0)
+        later = self.kv_packet(store, 2, 1, 1)
+        descriptor = self.unordered_descriptor(later, 2)
+        command = self.unordered_fragment(later, 2, descriptor, 0, len(later))
+        for _ in range(5):
+            snapshot = self.unordered_snapshot()
+            self.assertEqual(snapshot.stats.append_commands, 0)
+        self.assert_pending(command)
+        self.device.initialize()
+        self.completions.clear()
+        self.assertIsNone(self.device.completion(1))
+        self.assertEqual(self.unordered_snapshot().initialized, 0)
+        self.wire = new_store(store_module(Mock()))._binding_descriptor()
+        rsid = self.create()
+        self.bind(rsid, program=1)
+        self.delete(rsid)
+
+    def test_unordered_public_oversized_window_and_failed_descriptor(self):
+        directory = self.writer_directory("fdm-unordered-window-")
+        store, rsid = self.start_unordered_writer(directory, window=1)
+        packet = self.kv_packet(store, 1, 0, 2)
+        descriptor = self.unordered_descriptor(packet, 1)
+        command = self.unordered_fragment(packet, 1, descriptor, 0, len(packet))
+        self.assertNotEqual(self.wait_completion(command)[0], 0)
+        snapshot = self.unordered_snapshot()
+        self.assertEqual((snapshot.failed, snapshot.stats.append_commands), (1, 0))
+        self.assertEqual([head[0] for head in snapshot.heads], [0, 0])
+        self.delete(rsid)
+        rsid = self.create()
+        self.call(0, 0x21, (2 | (rsid << 16), 120, 1, 0, 0, 0), payload=self.unordered_wire)
+        later = self.kv_packet(store, 2, 1, 1)
+        descriptor = self.unordered_descriptor(later, 2)
+        command = self.unordered_fragment(later, 2, descriptor, 0, 512)
+        self.assertEqual(self.wait_completion(command), (0, 512))
+        first = self.kv_packet(store, 1, 0, 1)
+        invalid = self.unordered_descriptor(first, 1, session=store.session_id + 1)
+        command = self.unordered_fragment(first, 1, invalid, 0, len(first))
+        self.assertNotEqual(self.wait_completion(command)[0], 0)
+        self.assertEqual(self.unordered_snapshot().failed, 1)
+        # 普通槽中缺少 payload 的包仍有所有权，reset 必须清理而非伪造成功。
+        self.device.initialize()
+        self.completions.clear()
+        self.assertIsNone(self.device.completion(1))
+        self.wire = new_store(store_module(Mock()))._binding_descriptor()
+        rsid = self.create()
+        self.bind(rsid, program=1)
+        self.delete(rsid)
 
     def test_native_write_aggregates_without_execute(self):
         with tempfile.TemporaryDirectory(prefix="fdm-aggregate-device-") as directory:

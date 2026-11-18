@@ -11,6 +11,7 @@
 #include "hw/femu/sparf_workflow_abi.h"
 #include "hw/femu/fdm_kv_binding.h"
 #include "hw/femu/fdm_kv_attention.h"
+#include "hw/femu/fdm_attention_io.h"
 #include "sparf_writeback.h"
 #include "sparf_group_buffer.h"
 #include "sparf_wait.h"
@@ -611,6 +612,7 @@ static void init_mrs_slab(void *elem, void *arg)
     mrs->numr = 0;
     mrs->in_use = 0;
     mrs->fdm_kv_binding = NULL;
+    mrs->attention_io = NULL;
     pthread_spin_init(&mrs->lock, 0);
 }
 
@@ -697,6 +699,7 @@ static uint16_t memory_range_set_management(NvmeNamespace *ns, NvmeCmd *cmd, Nvm
         }
         mrs->in_use = false;
         mrs->fdm_kv_binding = NULL;
+        mrs->attention_io = NULL;
         mrs->numr = numr;
         mrs->mr = g_malloc0(sizeof(MemoryRange) * numr);
         mrs->mr_addr = g_malloc0(sizeof(void *) * numr);
@@ -746,13 +749,14 @@ static uint16_t memory_range_set_management(NvmeNamespace *ns, NvmeCmd *cmd, Nvm
             return NVME_MR_SET_IN_USE;
         }
         uint16_t released_numr = mrs->numr;
+        fdm_attention_io_unbind(mrs);
         mrs->numr = 0;
         pthread_spin_unlock(&memory_range_set_slab(ns)->lock);
         int sync_status = 0;
         for (uint32_t i = 0; i < released_numr; i++) {
             if (backend_cuda_drop_device_ptr(mrs->mr[i].backend,
-                                             mrs->mr[i].addr,
-                                             mrs->mr[i].len) != 0) {
+                                             mrs->mr_addr[i],
+                                             mrs->mr_len[i]) != 0) {
                 sync_status = -1;
             }
         }
@@ -764,16 +768,24 @@ static uint16_t memory_range_set_management(NvmeNamespace *ns, NvmeCmd *cmd, Nvm
             return NVME_DNR;
         }
         cqe->n.result = 0;
+    } else if (sel == CEMU_ATTENTION_INPUT_SELECTOR) {
+        if (!rsid || rsid > MAX_RSID || cmd->cdw11 || cmd->cdw12 || cmd->cdw13 ||
+            cmd->cdw14 || cmd->cdw15 || cmd->mptr || prp1 || prp2) return NVME_INVALID_FIELD;
+        pthread_spin_lock(&memory_range_set_slab(ns)->lock);
+        uint16_t status = fdm_attention_io_bind(ns, memory_range_set_get(ns, rsid));
+        pthread_spin_unlock(&memory_range_set_slab(ns)->lock);
+        return status;
     } else if (sel == CEMU_FDM_KV_BIND_SELECTOR) {
         if (rsid == 0 || rsid > MAX_RSID ||
             le32_to_cpu(cmd->cdw10) != (sel | ((uint32_t)rsid << 16)) ||
             (le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindParams_t) &&
-             le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindSlotsParams_t)) ||
+             le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindSlotsParams_t) &&
+             le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindIoParams_t)) ||
             le32_to_cpu(cmd->cdw12) > MAX_PIND || cmd->cdw13 || cmd->cdw14 || cmd->cdw15 ||
             cmd->fuse || cmd->psdt || cmd->res1 || cmd->res2 || cmd->mptr) {
             return NVME_INVALID_FIELD;
         }
-        FDMKV_BindSlotsParams_t wire = {0};
+        FDMKV_BindIoParams_t wire = {0};
         uint32_t wire_bytes = le32_to_cpu(cmd->cdw11);
         if (dma_write_prp(n, (uint8_t *)&wire, wire_bytes, prp1, prp2)) {
             return NVME_INVALID_FIELD | NVME_DNR;
@@ -785,7 +797,7 @@ static uint16_t memory_range_set_management(NvmeNamespace *ns, NvmeCmd *cmd, Nvm
         if (program) {
             pthread_mutex_lock(&program->lock);
         }
-        uint16_t status = fdm_kv_bind(ns, mrs, &wire, wire_bytes, program);
+        uint16_t status = fdm_kv_bind(ns, mrs, &wire.slots, wire_bytes, program);
         if (program) {
             pthread_mutex_unlock(&program->lock);
         }
@@ -2425,10 +2437,20 @@ static void *sparf_autonomous_main(void *opaque)
     struct rte_ring *completion = femu_ring_create(FEMU_RING_TYPE_MP_SC, 8);
     uint64_t result = (uint64_t)-1;
     if (!completion) goto finish;
+    struct cemu_sparf_workflow_header *input_header = job->args.data_buffer;
+    uint64_t vector_bytes = (uint64_t)input_header->batch_size * input_header->num_query_heads *
+        input_header->head_dim * (input_header->dtype == CEMU_SPARF_FLOAT16 ? 2 : 4);
+    if (!fdm_attention_io_wait(state->input_io, 0, vector_bytes)) goto finish;
     if (state->storage_read == fdm_kv_attention_read &&
         !fdm_kv_attention_wait(state->storage_opaque)) goto finish;
     while (state->resume != SPARF_RESUME_DONE) {
         if (parent->ns->ctrl->native_kv && qatomic_read(&parent->ns->ctrl->native_stop)) break;
+        /* mean 只在合并 V 的阶段使用，不把它提前串在 Q/Channel-K 前面。 */
+        if (state->resume == SPARF_RESUME_VALUE &&
+            !fdm_attention_io_wait(state->input_io, 1, vector_bytes)) {
+            result = (uint64_t)-1;
+            break;
+        }
         if (state->resume == SPARF_RESUME_VALUE || state->wait == SPARF_WAIT_IO) {
             sparf_wait_physical(state);
             if (trace) {
@@ -2494,6 +2516,7 @@ finish:
         run_functional_modeling(job);
     }
     if (completion) femu_ring_free(completion);
+    fdm_attention_io_finish(state->input_io, result != (uint64_t)-1);
     Slab *mrs_slab = memory_range_set_slab(parent->ns);
     pthread_spin_lock(&mrs_slab->lock);
     qatomic_dec(&memory_range_set_get(parent->ns, state->rsid)->in_use);
@@ -2604,6 +2627,10 @@ void compute_native_quiesce(NvmeNamespace *ns)
     bool locked = qemu_mutex_iothread_locked();
     if (locked) qemu_mutex_unlock_iothread();
     while (qatomic_read(&namespace->sparf_autonomous_active)) g_usleep(10);
+    for (unsigned index = 1; index <= MAX_RSID; index++) {
+        MemoryRangeSet *mrs = memory_range_set_get(ns, index);
+        if (mrs->numr && mrs->attention_io) fdm_attention_io_finish(mrs->attention_io, false);
+    }
     if (locked) qemu_mutex_lock_iothread();
 }
 
@@ -2637,6 +2664,7 @@ static void compute_native_exit(NvmeNamespace *ns)
     for (unsigned int index = 1; index <= MAX_RSID; index++) {
         MemoryRangeSet *mrs = memory_range_set_get(ns, index);
         if (mrs->numr) {
+            fdm_attention_io_unbind(mrs);
             g_free(mrs->mr);
             g_free(mrs->mr_addr);
             g_free(mrs->mr_len);
@@ -2669,7 +2697,7 @@ static uint16_t sparf_submit_autonomous(NvmeRequest *request, Program *program, 
     MemoryRangeSet *mrs = NULL;
     SsdBackend **backends = NULL;
     void **device_addresses = NULL;
-    bool admitted = false, referenced = false, pinned = false;
+    bool admitted = false, referenced = false, pinned = false, input_claimed = false;
     SparfGroupSession *group_session = NULL;
     NativeKvAttention *native_attention = NULL;
     FDMKV_Attention_t *fdm_attention = NULL;
@@ -2710,6 +2738,11 @@ static uint16_t sparf_submit_autonomous(NvmeRequest *request, Program *program, 
                                   mrs->mr_len, request->data_buffer,
                                   le32_to_cpu(command->dlen), request->ns->ctrl)) goto reject;
     struct cemu_sparf_workflow_header *header = request->data_buffer;
+    if (mrs->attention_io) {
+        if (!(header->flags & CEMU_SPARF_WORKFLOW_FDM) ||
+            !fdm_attention_io_begin(mrs->attention_io, le64_to_cpu(command->cparam2))) goto reject;
+        input_claimed = true;
+    }
     if (header->flags & CEMU_SPARF_WORKFLOW_FDM) {
         struct cemu_sparf_fdm_binding binding;
         memcpy(&binding, (uint8_t *)header + sizeof(*header), sizeof(binding));
@@ -2770,6 +2803,7 @@ static uint16_t sparf_submit_autonomous(NvmeRequest *request, Program *program, 
     job->args.data_buffer = request->data_buffer;
     job->args.buffer_len = le32_to_cpu(command->dlen);
     job->sparf_autonomous = g_new0(SparfAutonomous, 1);
+    job->sparf_autonomous->input_io = mrs->attention_io;
     job->sparf_autonomous->group_session = group_session;
     if (native_attention) {
         job->sparf_autonomous->storage_read = native_kv_attention_read;
@@ -2802,6 +2836,7 @@ static uint16_t sparf_submit_autonomous(NvmeRequest *request, Program *program, 
     qemu_sem_post(&namespace->sparf_autonomous_wakeup);
     return NVME_SUCCESS;
 reject:
+    if (input_claimed) fdm_attention_io_finish(mrs->attention_io, false);
     if (fdm_attention) {
         fdm_kv_attention_close(fdm_attention);
         g_free(fdm_attention);

@@ -92,7 +92,9 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
             pthread_spin_unlock(&sq->lock);
             break;
         }
-        nvme_inc_sq_head(sq);
+        if (!n->native_kv) {
+            nvme_inc_sq_head(sq);
+        }
         req = QTAILQ_FIRST(&sq->req_list);
         QTAILQ_REMOVE(&sq->req_list, req, entry);
         pthread_spin_unlock(&sq->lock);
@@ -108,6 +110,9 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
         req->sparf_cancelled = NULL;
         req->read_observation = NULL;
         req->fdm_kv_pending = false;
+        req->fdm_ingress_transfer = 0;
+        req->fdm_ingress_handle = 0;
+        req->fdm_ingress_final = false;
         fdm_io_trace_begin(req);
         if (sq->fdm_input_wait_started) {
             if (req->fdm_io_trace.enabled) {
@@ -127,6 +132,9 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
 
         uint32_t nsid = le32_to_cpu(cmd.nsid);
         if (nsid == 0 || nsid > n->num_namespaces) {
+            if (n->native_kv) {
+                nvme_inc_sq_head(sq);
+            }
             femu_err("%s, NVME_INVALID_NSID %" PRIu32 "\n", __func__, nsid);
             req->status = NVME_INVALID_NSID | NVME_DNR;
             if (n->native_kv) {
@@ -138,7 +146,19 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
         req->ns = &n->namespaces[nsid - 1];
         req->poller = n->multipoller_enabled ? index_poller : 1;
 
-        finished = nvme_io_cmd(n, &cmd, req);
+        FDMKV_RequestClaim claimed = n->native_kv ? fdm_kv_request_claim(req) :
+                                                   FDM_KV_REQUEST_LEGACY;
+        /* 新路径先保留真实请求及准入上下文，再确认消费 SQ；等待不占住 SQ 头。 */
+        if (n->native_kv) {
+            nvme_inc_sq_head(sq);
+        }
+        if (claimed == FDM_KV_REQUEST_OWNED) {
+            finished = 0;
+        } else if (claimed == FDM_KV_REQUEST_REJECTED) {
+            finished = 1;
+        } else {
+            finished = nvme_io_cmd(n, &cmd, req);
+        }
         if (finished && req->status != NVME_SUCCESS) {
             femu_err("Error IO processed! opcode %d\n", cmd.opcode);
         }
@@ -414,6 +434,7 @@ void *nvme_poller(void *arg)
                         nvme_process_sq_io(sq, index);
                     }
                 }
+                fdm_kv_requests_poll(n, queue_io_completion);
                 nvme_process_cq_cpl(n, index);
             }
             rcu_read_unlock();
@@ -463,6 +484,7 @@ void nvme_native_stop(FemuCtrl *n)
     if (!n->poller_on) {
         fdm_kv_aggregators_stop(n);
         fdm_kv_writers_stop(n);
+        fdm_kv_requests_reset(n);
         return;
     }
     qatomic_set(&n->native_stop, true);
@@ -471,6 +493,7 @@ void nvme_native_stop(FemuCtrl *n)
     if (n->num_namespaces == 3) compute_native_quiesce(&n->namespaces[2]);
     bb_native_stop(&n->namespaces[0]);
     fdm_kv_writers_stop(n);
+    fdm_kv_requests_reset(n);
     pqueue_free(n->pq[1]);
     femu_ring_free(n->to_poller[1]);
     g_free(n->pq);

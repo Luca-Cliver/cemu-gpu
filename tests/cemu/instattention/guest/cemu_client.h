@@ -5,8 +5,12 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <memory>
 
 namespace cemu::instattention {
+
+struct AsyncKvWrites;
+struct AsyncAttentionWrites;
 
 enum class ProgramTarget {
     Host,
@@ -57,7 +61,11 @@ public:
 
     std::uint16_t create_memory_ranges(const std::vector<MemoryRange> &ranges, bool pinned = false);
     void release_memory_ranges();
-    void bind_fdm_kv_buffer(const void *metadata, std::size_t metadata_size);
+    void bind_fdm_kv_buffer(const void *metadata, std::size_t metadata_size,
+                            std::size_t write_bytes = 0, std::uint32_t max_inflight = 0);
+    void poll_writes();
+    void drain_writes();
+    void enable_async_attention();
 
     void write_range(std::size_t range_index,
                      const void *data,
@@ -107,6 +115,8 @@ private:
     bool memory_ranges_pinned_ = false;
     std::vector<MemoryRange> memory_ranges_;
     std::vector<int> memory_fds_;
+    std::unique_ptr<AsyncKvWrites> async_kv_;
+    std::unique_ptr<AsyncAttentionWrites> async_attention_;
 };
 
 } // namespace cemu::instattention

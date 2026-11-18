@@ -55,11 +55,13 @@ def main():
         library = directory / (name + '.so')
         subprocess.run(['cc', *flags, '-I', str(ROOT / 'tests/cemu/kernel'),
                         str(directory / (name + '.c')), str(ROOT / 'hw/femu/fdm_kv_layout.c'),
+                        str(ROOT / 'hw/femu/fdm_kv_fragment.c'),
                         '-o', str(library)], check=True)
         libraries.append(library)
     harness = InstattentionQemuIoTest()
     executable = harness.build_sources([
         'hw/femu/fdm_kv_layout.c', 'hw/femu/fdm_kv_buffer.c', 'hw/femu/fdm_kv_receive.c',
+        'hw/femu/fdm_kv_fragment.c',
         'tests/cemu/instattention/experiments/bench_kv_aggregate.c'], str(directory))
     available = os.sched_getaffinity(0)
     cpu = min(available) if args.cpu is None else args.cpu

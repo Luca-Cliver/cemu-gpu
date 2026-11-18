@@ -47,6 +47,7 @@ class CemuDevice:
         replace_existing: bool = False,
         profiler=None,
         profile_range_names=None,
+        async_attention=False,
     ):
         if not program_name:
             raise ValueError("program name is required")
@@ -82,6 +83,7 @@ class CemuDevice:
         self.profiler = profiler
         self.profile_range_names = dict(profile_range_names or {})
         self._client: Optional[CemuClient] = None
+        self.async_attention = bool(async_attention)
 
     @property
     def is_open(self) -> bool:
@@ -122,8 +124,11 @@ class CemuDevice:
             )
             client.activate_program()
             client.create_memory_ranges(
-                [MemoryRange(spec.path, spec.offset, spec.size) for spec in self.ranges]
+                [MemoryRange(spec.path, spec.offset, spec.size) for spec in self.ranges],
+                **({"pinned": True} if self.async_attention else {})
             )
+            if self.async_attention:
+                client.enable_async_attention()
         except Exception:
             client.close()
             raise

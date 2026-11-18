@@ -4,6 +4,7 @@
 #include "hw/femu/bbssd/bb.h"
 #include "hw/femu/native_kv.h"
 #include "hw/femu/csd/memory.h"
+#include "hw/femu/fdm_kv_binding.h"
 
 #define NVME_IDENTIFY_DATA_SIZE 4096
 
@@ -130,6 +131,10 @@ static uint16_t nvme_create_sq(FemuCtrl *n, NvmeCmd *cmd)
     }
     if (!(NVME_SQ_FLAGS_PC(qflags)) && NVME_CAP_CQR(n->bar.cap)) {
         return NVME_INVALID_FIELD | NVME_DNR;
+    }
+    /* 新绑定的待准入池必须覆盖所有硬件 SQ 请求对象，不能扩队列后悄悄超配。 */
+    if (!fdm_kv_queue_capacity_available(n, (uint32_t)qsize + 1)) {
+        return NVME_MAX_QSIZE_EXCEEDED | NVME_DNR;
     }
 
     sq = g_malloc0(sizeof(*sq));
@@ -1004,6 +1009,11 @@ static uint16_t nvme_abort_req(FemuCtrl *n, NvmeCmd *cmd, uint32_t *result)
     }
 
     sq = n->sq[sqid];
+
+    if (n->native_kv && fdm_kv_request_abort(n, sqid, cid)) {
+        *result = 0;
+        return NVME_SUCCESS;
+    }
 
     while ((sq->head + index) % sq->size != sq->tail) {
         NvmeCmd abort_cmd;
