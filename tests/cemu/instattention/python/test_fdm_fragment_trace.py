@@ -34,12 +34,30 @@ class FragmentTraceTest(unittest.TestCase):
             self.assertEqual(report["size_histogram"][0]["KiB"], 4.5)
             self.assertEqual(report["sessions"][0]["peak_occupied"], 1)
 
+    def test_current_trace_uses_device_command_id(self):
+        rows = self.rows()
+        for row in rows:
+            row["version"] = 3
+            row["command_id"] = row.pop("transfer_id")
+        self.assertEqual(self.analyze(rows)["append_commands"], 1)
+
     def test_early_async_completion_rejected(self):
         rows = self.rows()
         for row in rows:
             row["completion_policy"] = 2
         with self.assertRaisesRegex(ValueError, "ordering"):
             self.analyze(rows)
+
+    def test_two_resident_fragments_share_one_physical_slot(self):
+        rows = self.rows()
+        rows += [dict(row, transfer_id=2, ns=row["ns"] + 1, grant_offset=4608, slot_bytes=9216)
+                 for row in self.rows()]
+        session = self.analyze(rows)["sessions"][0]
+        self.assertEqual((session["peak_occupied"], session["peak_resident_fragments"]), (1, 2))
+        self.assertEqual(session["slot_owned_sum_ms"], 8 / 1e6)
+        rows += [dict(row, slot=1, transfer_id=3, ns=row["ns"] - 2) for row in self.rows()]
+        session = self.analyze(rows)["sessions"][0]
+        self.assertEqual((session["tail_fragments"], session["tail_received_during_other_consume"]), (1, 1))
 
     def test_incomplete_and_slot_overwrite(self):
         self.assertTrue(self.analyze(self.rows()[:-1])["issues"])

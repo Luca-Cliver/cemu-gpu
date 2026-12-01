@@ -9,6 +9,7 @@ import time
 
 from .session import Config, load_runtime
 from .model_config import model_geometry
+from .experiment import validate_local_snapshot
 from .profiling import device_report, print_timing
 from .guest_clock import configure_guest_clock, verify_guest_clock
 
@@ -64,8 +65,10 @@ def main():
         if getattr(_cemu_client, "IO_PROFILE_VERSION", 0) != 1:
             parser.error("detailed profiling requires rebuilding the CEMU Guest client")
     model = Path(args.model).resolve()
-    if not (model / "config.json").is_file() or any(model.rglob("*.incomplete")):
-        parser.error("model must be a complete local snapshot")
+    try:
+        validate_local_snapshot(model)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
     prompts = args.prompt or ["The meaning of life is"]
     if args.prompt_token_ids:
         prompts = [{"prompt_token_ids": ids} for ids in json.loads(
@@ -105,12 +108,6 @@ def main():
                     len(prompts), heads, prompt_length, args.max_tokens - 1, cfg.compression_ratio)
     except ValueError as error:
         parser.error(str(error))
-    if not (list(model.glob("*.safetensors")) or list(model.glob("*.bin"))):
-        parser.error("local model has no weights")
-    for index in model.glob("*.index.json"):
-        shards = set(json.loads(index.read_text()).get("weight_map", {}).values())
-        if any(not (model / shard).is_file() for shard in shards):
-            parser.error(f"model snapshot is missing shards listed in {index.name}")
     try:
         guest_clock = configure_guest_clock()
     except (OSError, RuntimeError) as error:
@@ -196,6 +193,7 @@ def main():
                 device_timing = {"available": False, "reason": str(error)}
     payload = {
         "backend": "native" if args.native else "CEMU",
+        "model_directory": str(model),
         "generate_seconds": generate_seconds,
         "initialize_seconds": initialize_seconds,
         "drain_rpc_seconds": drain_seconds if not args.native else 0.0,

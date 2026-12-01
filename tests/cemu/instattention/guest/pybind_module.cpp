@@ -1,8 +1,10 @@
 #include "cemu_client.h"
 #include "io_transport.h"
+#include "kv_packet_pool.h"
 #include "../../util.h"
 
 #include <cstring>
+#include <dlfcn.h>
 #include <chrono>
 #include <limits>
 #include <stdexcept>
@@ -17,10 +19,50 @@ namespace py = pybind11;
 using cemu::instattention::CemuClient;
 using cemu::instattention::ExecuteOptions;
 using cemu::instattention::IoProfile;
+using cemu::instattention::KvPacketPool;
+using cemu::instattention::PackedKv;
 using cemu::instattention::MemoryRange;
 using cemu::instattention::ProgramTarget;
 
 namespace {
+
+struct HostCudaAllocator {
+    using Register = int (*)(void *, std::size_t, unsigned int);
+    using Unregister = int (*)(void *);
+    Register pin;
+    Unregister unpin;
+
+    HostCudaAllocator()
+    {
+        // 复用 PyTorch 已加载的运行库；普通客户端无需加载 CUDA 或安装 Toolkit。
+        void *library = nullptr;
+        for (auto name : {"libcudart.so.12", "libcudart.so.13", "libcudart.so.11.0"}) {
+            library = dlopen(name, RTLD_NOLOAD | RTLD_NOW);
+            if (library) break;
+        }
+        if (!library) throw std::runtime_error("GPU prefill pack requires a loaded CUDA runtime");
+        pin = reinterpret_cast<Register>(dlsym(library, "cudaHostRegister"));
+        unpin = reinterpret_cast<Unregister>(dlsym(library, "cudaHostUnregister"));
+        if (!pin || !unpin) throw std::runtime_error("CUDA host registration functions unavailable");
+    }
+};
+
+std::shared_ptr<void> allocate_pinned(std::size_t bytes)
+{
+    static const HostCudaAllocator cuda;
+    if (bytes > std::numeric_limits<std::size_t>::max() - 4095)
+        throw std::overflow_error("pinned KV allocation too large");
+    void *base = nullptr;
+    const auto length = (bytes + 4095) & ~std::size_t(4095);
+    const int error = posix_memalign(&base, 4096, length);
+    if (error) throw std::system_error(error, std::generic_category(), "pinned KV source buffer");
+    const int status = cuda.pin(base, length, 0);
+    if (status) {
+        std::free(base);
+        throw std::runtime_error("cudaHostRegister for KV failed: " + std::to_string(status));
+    }
+    return {base, [](void *address) { cuda.unpin(address); std::free(address); }};
+}
 
 std::uint64_t profile_clock_ns()
 {
@@ -96,6 +138,31 @@ PYBIND11_MODULE(_cemu_client, module)
 {
     module.doc() = "Guest-side Python bindings for CEMU computational-storage commands";
     module.attr("IO_PROFILE_VERSION") = 1;
+    module.attr("URING_DEPTH") = cemu::instattention::kUringDepth;
+    py::class_<PackedKv>(module, "PackedKv")
+        .def("payload_view", [](const PackedKv &packet) {
+            if (!packet.owner) throw py::value_error("KV packet already submitted");
+            // numpy/Torch 视图独立持有租约；提交会 move 原 packet，但不会提前复用 V。
+            py::capsule lease(new std::shared_ptr<void>(packet.owner), [](void *ptr) {
+                delete static_cast<std::shared_ptr<void> *>(ptr);
+            });
+            return py::array_t<std::uint8_t>(packet.payload_bytes, packet.data() + 512, lease);
+        })
+        .def("__len__", [](const PackedKv &packet) { return packet.payload_bytes; });
+    py::class_<KvPacketPool>(module, "KvPacketPool")
+        .def(py::init<std::size_t>())
+        .def_static("pinned", [](std::size_t slots) {
+            return std::make_unique<KvPacketPool>(slots, allocate_pinned);
+        })
+        .def("reserve", &KvPacketPool::reserve)
+        .def("pack", [](KvPacketPool &pool, py::array keys, py::array values) {
+            const auto key = keys.request(), value = values.request();
+            if (key.ndim != 3 || key.shape != value.shape || !keys.dtype().is(values.dtype()) ||
+                key.itemsize != 2 || !contiguous_buffer_size(key) || !contiguous_buffer_size(value))
+                throw py::value_error("expected matching contiguous 16-bit [token, head, dim] K/V");
+            py::gil_scoped_release release;
+            return pool.pack(key.ptr, value.ptr, key.shape[0], key.shape[1], key.shape[2] * 2);
+        });
     module.def("guest_clock_snapshot", []() {
         const auto steady = std::chrono::steady_clock::now();
         const auto high_resolution = std::chrono::high_resolution_clock::now();
@@ -237,6 +304,22 @@ PYBIND11_MODULE(_cemu_client, module)
                  py::gil_scoped_release release;
                  client.bind_fdm_kv_buffer(info.ptr, size, write_bytes, max_inflight);
              }, py::arg("metadata"), py::arg("write_bytes") = 0, py::arg("max_inflight") = 0)
+        .def("write_kv_packet",
+             [](CemuClient &client, const py::bytes &header, PackedKv &packet,
+                bool profile) -> py::object {
+                 const auto started = profile ? profile_clock_ns() : 0;
+                 const auto *data = PyBytes_AS_STRING(header.ptr());
+                 const auto size = PyBytes_GET_SIZE(header.ptr());
+                 auto owned = std::move(packet);
+                 const auto prepared = profile ? profile_clock_ns() : 0;
+                 IoProfile timing;
+                 {
+                     py::gil_scoped_release release;
+                     client.write_kv_packet(data, size, std::move(owned), profile ? &timing : nullptr);
+                 }
+                 if (profile) return py::make_tuple(py::none(), profile_result(timing, started, prepared));
+                 return py::none();
+             }, py::arg("header"), py::arg("packet"), py::kw_only(), py::arg("profile") = false)
         .def("write_range",
              [](CemuClient &client, std::size_t range_index,
                 const py::buffer &buffer, std::uint64_t range_offset, bool profile) -> py::object {

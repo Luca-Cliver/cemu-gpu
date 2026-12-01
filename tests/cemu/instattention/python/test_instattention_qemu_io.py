@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 from pathlib import Path
@@ -12,52 +13,58 @@ BUILD = Path(os.environ.get("CEMU_QEMU_BUILD_DIR", ROOT / "build")).resolve()
 
 
 class InstattentionQemuIoTest(unittest.TestCase):
+    def test_fdm_kv_layout(self):
+        self.run_sources(["hw/femu/fdm_kv_layout.c", "hw/femu/fdm_kv_buffer.c",
+                          "tests/cemu/instattention/guest/test_fdm_kv_layout.c"])
+
     def test_fdm_fragment_receive(self):
         self.run_sources([
             "hw/femu/fdm_kv_fragment.c",
             "hw/femu/fdm_kv_receive.c",
-            "hw/femu/fdm_kv_admission.c",
-            "hw/femu/fdm_kv_ingress.c",
             "tests/cemu/instattention/guest/test_fdm_fragment_receive.c",
         ])
 
-    def test_fdm_requests(self):
-        self.run_sources([
-            "hw/femu/fdm_kv_admission.c",
-            "hw/femu/fdm_kv_ingress.c",
-            "hw/femu/fdm_kv_request.c",
-            "hw/femu/fdm_kv_fragment_request.c",
-            "hw/femu/fdm_kv_receive.c", "hw/femu/fdm_kv_fragment.c",
-            "tests/cemu/instattention/guest/test_fdm_no_dma.c",
-            "tests/cemu/instattention/guest/test_fdm_requests.c",
-        ])
-
-    def test_fdm_ingress_receive(self):
-        self.run_sources([
-            "hw/femu/fdm_kv_layout.c",
-            "hw/femu/fdm_kv_buffer.c",
-            "hw/femu/fdm_kv_receive.c",
-            "hw/femu/fdm_kv_fragment.c",
-            "hw/femu/fdm_kv_admission.c",
-            "hw/femu/fdm_kv_ingress.c",
-            "tests/cemu/instattention/guest/test_fdm_ingress_receive.c",
-        ])
-
-    def test_fdm_kv_layout(self):
-        self.run_aggregate_test("test_fdm_kv_layout.c")
-
-    def test_fdm_reorder(self):
-        self.run_aggregate_test("test_fdm_reorder.c")
-
     def test_fdm_fragment_aggregate(self):
-        self.run_aggregate_test("test_fdm_fragment_aggregate.c", [
-            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
-        ])
+        self.run_aggregate_test("test_fdm_fragment_aggregate.c")
 
     def test_fdm_fragment_aggregate_sanitized(self):
-        self.run_aggregate_test("test_fdm_fragment_aggregate.c", [
-            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
-        ], sanitize=True)
+        self.run_aggregate_test("test_fdm_fragment_aggregate.c", sanitize=True)
+
+    def test_decode_copy_sweep(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["make", "-s", "-C", str(ROOT / "tests/cemu/kernel"),
+                            f"BUILD_DIR={directory}", "kv-copy-bench", "kv-refresh-probe"], check=True)
+            executable = self.build_sources([
+                "hw/femu/fdm_kv_layout.c", "hw/femu/fdm_kv_buffer.c",
+                "hw/femu/fdm_kv_receive.c", "hw/femu/fdm_kv_fragment.c",
+                "tests/cemu/instattention/guest/test_fdm_fragment_aggregate.c",
+            ], directory)
+            for workers in (0, 1, 2, 4):
+                with self.subTest(workers=workers):
+                    trace = Path(directory) / f"device-{workers}"
+                    subprocess.run([str(executable), f"{directory}/fdm_copy{workers}.so", "copy"],
+                                   env=dict(os.environ, CEMU_FDM_IO_TRACE=str(trace)), check=True, timeout=30)
+                    if workers:
+                        with Path(f"{trace}.17.copy.csv").open() as source:
+                            rows = list(csv.DictReader(source))
+                        self.assertEqual(len(rows), 48)
+                        self.assertEqual(sum(int(row["vectors"]) for row in rows), 32 * 20)
+                        self.assertEqual({int(row["threads"]) for row in rows}, {workers})
+                        self.assertEqual({int(row["layer"]) for row in rows}, {0})
+            trace = Path(directory) / "refresh"
+            subprocess.run([str(executable), f"{directory}/fdm_refresh_probe.so", "copy"],
+                           env=dict(os.environ, CEMU_FDM_IO_TRACE=str(trace)), check=True, timeout=30)
+            with Path(f"{trace}.17.copy.csv").open() as source:
+                rows = list(csv.DictReader(source))
+            def total(field):
+                return sum(int(row[field]) for row in rows)
+            self.assertEqual(total("refresh_calls"), 288)
+            self.assertEqual(total("refresh_unchanged"), 288)
+            for kind in ("token_k", "channel_k", "token_v"):
+                self.assertEqual(total(kind + "_lookups"), 10)
+                self.assertEqual(total(kind + "_trailing"), 0)
+                self.assertEqual(total(kind + "_advanced"), 0)
+                self.assertEqual(total(kind + "_tokens"), 0)
 
     def test_fdm_fragment_pipeline(self):
         self.run_fragment_pipeline(False)
@@ -67,26 +74,9 @@ class InstattentionQemuIoTest(unittest.TestCase):
 
     def run_fragment_pipeline(self, sanitize):
         self.run_aggregate_test("test_fdm_fragment_pipeline.c", [
-            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
             "hw/femu/fdm_kv_request.c", "hw/femu/fdm_kv_fragment_request.c",
             "hw/femu/fdm_kv_consume.c",
         ], sanitize=sanitize)
-
-    def test_fdm_consume(self):
-        self.run_aggregate_test("test_fdm_consume.c", [
-            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
-            "hw/femu/fdm_kv_request.c", "hw/femu/fdm_kv_consume.c",
-            "hw/femu/fdm_kv_fragment_request.c",
-            "tests/cemu/instattention/guest/test_fdm_no_dma.c",
-        ])
-
-    def test_fdm_writer_reorder(self):
-        self.run_aggregate_test("test_fdm_writer_reorder.c", [
-            "hw/femu/fdm_kv_admission.c", "hw/femu/fdm_kv_ingress.c",
-            "hw/femu/fdm_kv_request.c", "hw/femu/fdm_kv_consume.c",
-            "hw/femu/fdm_kv_fragment_request.c",
-            "tests/cemu/instattention/guest/test_fdm_no_dma.c",
-        ])
 
     def run_aggregate_test(self, source, extra_sources=(), sanitize=False):
         with tempfile.TemporaryDirectory(prefix="cemu-fdm-aggregate-") as directory:

@@ -53,7 +53,7 @@ instattention-fdm-buffer-write-qtest: instattention-fdm-buffer-init-qtest
 
 .PHONY: instattention-fdm-buffer-aggregate-test
 instattention-fdm-buffer-aggregate-test:
-	PYTHONPATH="$(INSTATTENTION_DIR)/python:$${PYTHONPATH}" $(PYTHON) -m unittest -v test_instattention_qemu_io.InstattentionQemuIoTest.test_fdm_kv_layout
+	PYTHONPATH="$(INSTATTENTION_DIR)/python:$${PYTHONPATH}" $(PYTHON) -m unittest -v test_instattention_qemu_io.InstattentionQemuIoTest.test_fdm_kv_layout test_instattention_qemu_io.InstattentionQemuIoTest.test_fdm_fragment_aggregate
 
 instattention-fdm-buffer-init-qtest:
 	PYTHONPATH="$(INSTATTENTION_DIR)/python:$${PYTHONPATH}" $(PYTHON) -m unittest -v test_fdm_kv_binding

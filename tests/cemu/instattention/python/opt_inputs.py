@@ -40,10 +40,11 @@ def prepare_prompt(model_directory, batch_size, prompt_length, decode_steps,
         prompt = np.arange(batch_size * prompt_length, dtype=np.int64).reshape(batch_size, prompt_length)
         prompt = prompt % (vocabulary - 3) + 3
         prompt[:, 0] = config.get("bos_token_id", 2)
+    pad_token_id = config.get("pad_token_id", 1 if config.get("model_type") == "opt" else None)
     if (prompt.ndim != 2 or prompt.shape[0] != batch_size or prompt.shape[1] < 1 or
             not np.issubdtype(prompt.dtype, np.integer) or
             np.any(prompt < 0) or np.any(prompt >= vocabulary) or
-            np.any(prompt == config.get("pad_token_id", 1)) or
+            (pad_token_id is not None and np.any(prompt == pad_token_id)) or
             prompt.shape[1] + decode_steps > config["max_position_embeddings"]):
         raise ValueError("prompt must contain valid unpadded integer IDs, match batch size and fit model capacity")
     return prompt.astype(np.int64, copy=False), tokenizer

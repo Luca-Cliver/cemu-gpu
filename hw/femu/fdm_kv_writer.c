@@ -28,6 +28,18 @@ static GMutex *writer_lock(FDMKV_Binding_t *binding)
     return &memory->fdm_kv_lock;
 }
 
+static void writer_acquire(FDMKV_Binding_t *binding)
+{
+    g_mutex_lock(writer_lock(binding));
+    fdm_kv_lock_owner(&binding->lock_trace, FDM_LOCK_WRITEBACK);
+}
+
+static void writer_release(FDMKV_Binding_t *binding)
+{
+    fdm_kv_lock_owner(&binding->lock_trace, FDM_LOCK_OTHER);
+    g_mutex_unlock(writer_lock(binding));
+}
+
 static void mark_metadata(FDMKV_Binding_t *binding)
 {
     backend_cuda_mark_host_dirty(binding->fdm_ns->backend, binding->buffer,
@@ -64,12 +76,12 @@ static uint64_t page_key(const FDMKV_Buffer_t *buffer,
            coordinate->token / layout->token_group_tokens;
 }
 
-static bool staged_contains(const FDMKV_Buffer_t *buffer, uint64_t key)
+static bool awaiting_writeback(const FDMKV_Buffer_t *buffer, uint64_t key)
 {
     for (uint32_t index = buffer->page_hash[hash_slot(buffer, key)]; index;
          index = buffer->staged[index].hash_next) {
         if (buffer->staged[index].key == key) {
-            return true;
+            return buffer->staged[index].ready != FDM_KV_PAGE_CLEAN;
         }
     }
     return false;
@@ -90,7 +102,7 @@ static void advance_committed(FDMKV_Buffer_t *buffer,
         coordinate.token = head->committed[kind];
         for (uint32_t stripe = 0; stripe < stripes; stripe++) {
             coordinate.channel = stripe * geometry->channels_per_page;
-            if (staged_contains(buffer, page_key(buffer, &coordinate))) {
+            if (awaiting_writeback(buffer, page_key(buffer, &coordinate))) {
                 return;
             }
         }
@@ -107,31 +119,19 @@ static void complete_writeback(NvmeRequest *request, bool cancelled)
     FDMKV_Buffer_t *buffer = binding->buffer;
     FDMKV_Writeback_t *writeback = &buffer->writebacks[completion->index];
 
-    g_mutex_lock(writer_lock(binding));
+    writer_acquire(binding);
     assert(writeback->active && buffer->stats.inflight_blocks);
     if (cancelled) {
         fdm_kv_receive_fail(buffer);
     }
-    if (!writer->stop && !buffer->failed) {
-        for (uint32_t index = writeback->first; index; index = buffer->staged[index].next) {
-            FDMKV_StagedPage_t *page = &buffer->staged[index];
-            uint32_t *link = &buffer->page_hash[hash_slot(buffer, page->key)];
-            while (*link != index) {
-                assert(*link);
-                link = &buffer->staged[*link].hash_next;
-            }
-            *link = page->hash_next;
-        }
+    if (!writer->stop && !fdm_kv_buffer_failed(buffer)) {
         uint32_t index = writeback->first;
         while (index) {
             uint32_t next = buffer->staged[index].next;
+            fdm_kv_cache_written_page(buffer, binding->fragment_progress, index);
             advance_committed(buffer, &buffer->staged[index].coordinate);
-            buffer->staged[index].next = buffer->free_page;
-            buffer->free_page = index;
-            buffer->free_pages++;
             index = next;
         }
-        buffer->stats.staged_pages -= writeback->count;
         if (writeback->count == buffer->block_pages) {
             buffer->stats.write_blocks++;
         } else {
@@ -149,13 +149,13 @@ static void complete_writeback(NvmeRequest *request, bool cancelled)
                                                   buffer->writebacks[index].deadline_ns);
         }
     }
-    if (buffer->draining && !buffer->stats.staged_pages && !buffer->failed) {
+    if (buffer->draining && !buffer->stats.staged_pages && !fdm_kv_buffer_failed(buffer)) {
         buffer->sealed = 1;
     }
     mark_metadata(binding);
     g_cond_broadcast(&writer->wake);
     fdm_kv_async_notify_locked(binding);
-    g_mutex_unlock(writer_lock(binding));
+    writer_release(binding);
 }
 
 static FDMKV_BlockQueue_t *ready_block(FDMKV_Buffer_t *buffer)
@@ -174,13 +174,14 @@ static void *buffer_worker(void *opaque)
     FDMKV_Writer_t *writer = opaque;
     FDMKV_Binding_t *binding = writer->binding;
     FDMKV_Buffer_t *buffer = binding->buffer;
-    GMutex *lock = writer_lock(binding);
 
-    g_mutex_lock(lock);
+    writer_acquire(binding);
     while (!writer->stop) {
         FDMKV_BlockQueue_t *block = ready_block(buffer);
-        if (buffer->failed || !block || !buffer->free_writeback) {
-            g_cond_wait(&writer->wake, lock);
+        if (fdm_kv_buffer_failed(buffer) || !block || !buffer->free_writeback) {
+            fdm_kv_lock_owner(&binding->lock_trace, FDM_LOCK_OTHER);
+            g_cond_wait(&writer->wake, writer_lock(binding));
+            fdm_kv_lock_owner(&binding->lock_trace, FDM_LOCK_WRITEBACK);
             continue;
         }
         uint32_t slot = buffer->free_writeback;
@@ -209,9 +210,9 @@ static void *buffer_worker(void *opaque)
         uint32_t page_index = writeback->first;
         CemuKvStatus status = CEMU_KV_OK;
         if (!writer->registered) {
-            g_mutex_unlock(lock);
+            writer_release(binding);
             status = bb_native_kv_register(binding->nvm_ns, &writer->identity, &writer->geometry);
-            g_mutex_lock(lock);
+            writer_acquire(binding);
             writer->registered = status == CEMU_KV_OK;
             if (status != CEMU_KV_OK) {
                 femu_err("FDM KV writer register failed: task=%" PRIu64 ", status=%u\n",
@@ -219,7 +220,7 @@ static void *buffer_worker(void *opaque)
                 fdm_kv_receive_fail(buffer);
             }
         }
-        while (page_index && !writer->stop && !buffer->failed) {
+        while (page_index && !writer->stop && !fdm_kv_buffer_failed(buffer)) {
             uint32_t count = 0;
             while (page_index && count < buffer->batch_pages) {
                 FDMKV_StagedPage_t *page = &buffer->staged[page_index];
@@ -234,10 +235,10 @@ static void *buffer_worker(void *opaque)
                 page_index = page->next;
             }
             CemuKvDeviceBatchResult result = {0};
-            g_mutex_unlock(lock);
+            writer_release(binding);
             status = bb_native_kv_batch(binding->nvm_ns, &writer->identity,
                                         writer->pages, count, true, start_ns, &result);
-            g_mutex_lock(lock);
+            writer_acquire(binding);
             buffer->stats.write_bytes += result.transferred_bytes;
             buffer->stats.write_batches++;
             writeback->deadline_ns = MAX(writeback->deadline_ns, result.ready_ns);
@@ -251,16 +252,16 @@ static void *buffer_worker(void *opaque)
             }
         }
         completion->request.stat.expire_time = writeback->deadline_ns;
-        bool failed = writer->stop || buffer->failed;
+        bool failed = writer->stop || fdm_kv_buffer_failed(buffer);
         mark_metadata(binding);
-        g_mutex_unlock(lock);
+        writer_release(binding);
         if (failed || !nvme_submit_internal_completion(binding->nvm_ns->ctrl,
                                                        &completion->request)) {
             complete_writeback(&completion->request, true);
         }
-        g_mutex_lock(lock);
+        writer_acquire(binding);
     }
-    g_mutex_unlock(lock);
+    writer_release(binding);
     return NULL;
 }
 
@@ -309,21 +310,18 @@ void fdm_kv_writer_wake(FDMKV_Binding_t *binding)
 
 bool fdm_kv_writer_can_progress(const FDMKV_Binding_t *binding)
 {
-    return binding->writer && !binding->writer->stop && !binding->buffer->failed &&
+    return binding->writer && !binding->writer->stop && !fdm_kv_buffer_failed(binding->buffer) &&
            (binding->buffer->stats.inflight_blocks || ready_block(binding->buffer));
 }
 
 bool fdm_kv_writer_drain(FDMKV_Binding_t *binding)
 {
     FDMKV_Buffer_t *buffer = binding->buffer;
-    if (!binding->writer || binding->writer->stop || buffer->failed || buffer->leases) {
+    if (!binding->writer || binding->writer->stop || fdm_kv_buffer_failed(buffer) || buffer->leases) {
         return false;
     }
     if (!buffer->draining) {
         /* 乱序页的 valid_tokens 是数量而非前缀；有洞时不能按 partial page 冲刷。 */
-        if (binding->reorder && !fdm_kv_reorder_drain_valid(buffer, binding->reorder)) {
-            return false;
-        }
         if (binding->fragment_progress && (binding->ingress_request_count >
             (binding->fragment_drain_request ? 1U : 0U) ||
             !fdm_kv_fragment_drain_valid(buffer, binding->fragment_progress))) {
@@ -398,9 +396,9 @@ void fdm_kv_writers_stop(FemuCtrl *ctrl)
 {
     for (GList *entry = ctrl->fdm_kv_bindings; entry; entry = entry->next) {
         FDMKV_Binding_t *binding = entry->data;
-        g_mutex_lock(writer_lock(binding));
+        writer_acquire(binding);
         fdm_kv_writer_request_stop(binding);
-        g_mutex_unlock(writer_lock(binding));
+        writer_release(binding);
     }
     for (GList *entry = ctrl->fdm_kv_bindings; entry; entry = entry->next) {
         FDMKV_Binding_t *binding = entry->data;

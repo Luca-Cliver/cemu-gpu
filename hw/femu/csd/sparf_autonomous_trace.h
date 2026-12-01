@@ -6,6 +6,11 @@
 #include <stdbool.h>
 #include "hw/femu/read_observation.h"
 
+typedef struct FdmKvWaitTrace {
+    bool waited_prefix;
+    uint64_t wait_ns, lock_ns, aggregate_ns, writeback_ns, prefix_ns;
+} FdmKvWaitTrace;
+
 typedef struct SparfTraceStamp {
     uint64_t host_ns, virtual_ns;
 } SparfTraceStamp;
@@ -29,10 +34,13 @@ typedef struct SparfReadTrace {
 } SparfReadTrace;
 
 typedef struct SparfAutonomousTrace {
+    struct SparfPendingBegin *pending_begin;
     uint64_t request;
     int engine;
     unsigned int engines, compute_units;
     bool read_diagnostics;
+    bool waited_q;
+    FdmKvWaitTrace kv;
     const char *group_write_order;
     SparfTraceStamp admitted, started, ready;
     SparfReadTrace reads[3];

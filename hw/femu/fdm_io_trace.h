@@ -31,7 +31,6 @@ typedef struct FdmIoTrace {
     uint64_t space_retry_ns, busy_retry_ns, drain_retry_ns, model_retry_ns;
     uint64_t aggregate_yield_ns;
     FdmIoRetry retry;
-    FDMKV_AggregateProfile aggregate_profile;
     uint64_t aggregate_probe_calls, aggregate_thread_cpu_ns;
     uint64_t aggregate_minor_faults, aggregate_major_faults;
     uint64_t aggregate_voluntary_switches, aggregate_involuntary_switches;
@@ -42,9 +41,10 @@ typedef struct FdmIoTrace {
 
 struct NvmeRequest;
 struct FDMKV_Binding;
+struct FDMKV_Fragment;
 bool fdm_slot_trace_enabled(void);
-void fdm_slot_trace_event(const struct FDMKV_Binding *binding, uint64_t transfer,
-    uint32_t slot, const char *event, const FDMKV_AppendHeader_t *header);
+void fdm_slot_trace_event(const struct FDMKV_Binding *binding, uint64_t command_id,
+    uint32_t slot, const char *event, const struct FDMKV_Fragment *fragment);
 void fdm_io_trace_begin(struct NvmeRequest *request);
 void fdm_io_trace_end(struct NvmeRequest *request);
 void fdm_io_trace_background(struct NvmeRequest *request, uint16_t qid);

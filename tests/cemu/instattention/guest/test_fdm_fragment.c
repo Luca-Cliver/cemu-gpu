@@ -201,6 +201,32 @@ static void test_other_geometry(void)
 
 int main(void)
 {
+    /* 后半 K 和前半 V 落在不同 slot/位置，且包的首行是最后一个槽。 */
+    uint8_t rows[16] = {7,0,0,0,9,0,0,0, 2,0,0,0,3,0,0,0};
+    FDMKV_Fragment fragment = example(), decoded;
+    fragment.batch = 7;
+    fragment.token_first = 9;
+    fragment.token_count = 1;
+    fragment.decode_rows = rows;
+    fragment.payload_bytes = 12 * 256;
+    fragment.payload_length = 6 * 256;
+    fragment.payload_offset = 3 * 256;
+    uint32_t bytes;
+    uint8_t wire[512];
+    CHECK(fdm_kv_fragment_encode(&fragment, wire, sizeof(wire), &bytes));
+    CHECK(fdm_kv_fragment_decode(wire, sizeof(wire), bytes, &identity, &geometry, &decoded));
+    FDMKV_FragmentCursor cursor;
+    FDMKV_FragmentRun run;
+    CHECK(fdm_kv_fragment_cursor_init(&cursor, &decoded));
+    for (unsigned index = 0; index < 6; index++) {
+        CHECK(fdm_kv_fragment_next(&cursor, &run));
+        CHECK(run.batch == (index < 3 ? 2 : 7) && run.token_first == (index < 3 ? 3 : 9));
+        CHECK(run.kind == (index < 3 ? FDM_KV_TOKEN_K : FDM_KV_TOKEN_V));
+        CHECK(run.head == 5 + index % 3 && run.token_count == 1);
+    }
+    CHECK(!fdm_kv_fragment_next(&cursor, &run));
+    wire[104] = 7;
+    CHECK(!fdm_kv_fragment_decode(wire, sizeof(wire), bytes, &identity, &geometry, &decoded));
     test_ranges();
     test_invalid();
     test_planner();

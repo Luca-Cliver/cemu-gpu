@@ -1,5 +1,6 @@
 #include "io_transport.h"
 #include "cemu_client.h"
+#include "kv_packet_pool.h"
 
 #include <array>
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <fcntl.h>
 #include <future>
 #include <iostream>
+#include <poll.h>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -105,6 +107,17 @@ static void test_payload_aligned_write(int descriptor)
     for (std::size_t offset = 0; offset < packet.size(); offset++)
         if (packet[offset] != (offset < 512 ? 0x17 : 0x43))
             throw std::runtime_error("payload-aligned source lifetime mismatch");
+    KvPacketPool pool(1);
+    auto packed = pool.pack(packet.data(), packet.data(), 1, 2, 128);
+    auto *address = packed.data();
+    std::memset(address, 0, 512);
+    UringWriteQueue queue(1, packed.wire_bytes);
+    queue.submit(descriptor, address, packed.wire_bytes, 0, 512, std::move(packed.owner));
+    if (last_sqe_address != reinterpret_cast<std::uintptr_t>(address))
+        throw std::runtime_error("prepared payload copied before SQ submission");
+    queue.drain();
+    auto next = pool.pack(packet.data(), packet.data(), 1, 2, 128);
+    if (next.data() != address) throw std::runtime_error("completed buffer not recycled");
 }
 
 static void test_submission_failure(int descriptor, int result)
@@ -145,32 +158,34 @@ static void test_pending_write_lifetime()
         require(fcntl(descriptors[1], F_SETFL, 0) == 0, "cannot set blocking pipe writer");
         std::promise<void> submitted;
         auto submission = submitted.get_future();
+        constexpr unsigned packets = 3;
         auto reader = std::async(std::launch::async, [&] {
             bool returned = submission.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
-            ssize_t count = read(descriptors[0], filler.data(), filler.size());
-            return returned && count == 4096;
+            std::size_t received = 0;
+            while (received < filled + packets * filler.size()) {
+                pollfd input{descriptors[0], POLLIN, 0};
+                require(poll(&input, 1, 5000) == 1, "timed out waiting for queued pipe payload");
+                auto count = read(descriptors[0], filler.data(), filler.size());
+                require(count > 0, "missing queued pipe payload");
+                for (ssize_t index = 0; index < count; ++index)
+                    require(filler[index] == (received + index < filled ? 0 : 0x73),
+                            "source buffer freed before delayed CQE");
+                received += count;
+            }
+            return returned;
         });
-        auto request = [&] {
+        UringWriteQueue writes;
+        for (unsigned packet = 0; packet < packets; ++packet) {
             std::array<unsigned char, 4096> source;
             source.fill(0x73);
-            auto pending = uring_submit_write(descriptors[1], source.data(), source.size(), 0);
+            writes.submit(descriptors[1], source.data(), source.size(), 0);
             source.fill(0xff);
-            return pending;
-        }();
+        }
         submitted.set_value();
-        require(reader.get(), "async submit waited for IO completion instead of submission");
         close(descriptors[1]);
         descriptors[1] = -1;
-        require(request.result() == filler.size(), "delayed write failed after source/fd release");
-        std::vector<unsigned char> output(filled);
-        std::size_t received = 0;
-        while (received < output.size()) {
-            bytes = read(descriptors[0], output.data() + received, output.size() - received);
-            require(bytes > 0, "delayed pipe payload missing");
-            received += static_cast<std::size_t>(bytes);
-        }
-        for (std::size_t index = filled - filler.size(); index < output.size(); ++index)
-            require(output[index] == 0x73, "source buffer freed before delayed CQE");
+        require(reader.get(), "third submit waited for an earlier write CQE");
+        writes.drain();
     } catch (...) {
         close(descriptors[0]);
         if (descriptors[1] >= 0) close(descriptors[1]);

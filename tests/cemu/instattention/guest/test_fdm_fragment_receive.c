@@ -14,9 +14,7 @@ typedef struct Fixture {
     FDMKV_Buffer_t buffer;
     FDMKV_InputSlot_t slots[2];
     FDMKV_ReceiveState_t receive[2];
-    uint64_t received_head;
     uint8_t input[2][4096];
-    uint8_t bitmap[2][128];
 } Fixture;
 
 static void initialize(Fixture *fixture)
@@ -30,16 +28,12 @@ static void initialize(Fixture *fixture)
             .head_dim = 128, .max_tokens = 64, .element_bytes = 2},
         .append_max_tokens = 64, .row_bytes = 256,
         .input_bytes = sizeof(fixture->input[0]), .input_slots = 2,
-        .slots = fixture->slots, .received_heads = &fixture->received_head,
-        .next_receive_id = 1, .next_aggregate_id = 1,
+        .slots = fixture->slots,
         .input = fixture->input[0], .receive = &fixture->receive[0],
     };
     for (uint32_t index = 0; index < 2; index++) {
         fixture->slots[index].input = fixture->input[index];
         fixture->slots[index].receive = &fixture->receive[index];
-        fixture->receive[index].received_bitmap = fixture->bitmap[index];
-        fixture->receive[index].bitmap_bytes = sizeof(fixture->bitmap[index]);
-        fixture->receive[index].next_request_id = 1;
     }
 }
 
@@ -62,7 +56,6 @@ static uint32_t acquire(Fixture *fixture, FDMKV_Fragment fragment, uint32_t *wir
     CHECK(fdm_kv_fragment_acquire(&fixture->buffer, *wire_bytes, &slot, &destination) ==
           FDM_KV_RECEIVE_ACCEPTED);
     CHECK(destination == fixture->input[slot]);
-    CHECK(!fixture->slots[slot].transfer_id);
     CHECK(fixture->slots[slot].dma_active);
     memcpy(destination, header, sizeof(header));
     memset(destination + 512, 0x6b, fragment.payload_length);
@@ -80,14 +73,12 @@ static void consume(Fixture *fixture, uint32_t slot)
     CHECK(fdm_kv_fragment_release(&fixture->buffer, slot));
     CHECK(!fdm_kv_fragment_release(&fixture->buffer, slot));
     CHECK(fixture->buffer.input == fixture->input[0]);
-    CHECK(fixture->receive[slot].received_bitmap == fixture->bitmap[slot]);
 }
 
 static void test_concurrent_slots(void)
 {
     Fixture fixture;
     initialize(&fixture);
-    memset(fixture.bitmap, 0xa5, sizeof(fixture.bitmap));
     uint32_t key_bytes, value_bytes;
     uint32_t key_slot = acquire(&fixture, metadata(0, 1024), &key_bytes);
     uint32_t value_slot = acquire(&fixture, metadata(1024, 1024), &value_bytes);
@@ -135,11 +126,6 @@ static void test_concurrent_slots(void)
     CHECK(fdm_kv_slot_pause_unordered(&fixture.buffer, key_slot));
     consume(&fixture, next_slot);
     consume(&fixture, key_slot);
-    CHECK(fixture.received_head == 0 && fixture.buffer.next_receive_id == 1 &&
-          fixture.buffer.next_aggregate_id == 1 && fixture.buffer.last_transfer_id == 0);
-    for (size_t index = 0; index < sizeof(fixture.bitmap); index++) {
-        CHECK(((uint8_t *)fixture.bitmap)[index] == 0xa5);
-    }
     CHECK(fixture.input[key_slot][512] == 0x6b);
 }
 
@@ -203,37 +189,11 @@ static void test_invalid(void)
     }
 }
 
-static void test_legacy(void)
-{
-    Fixture fixture;
-    initialize(&fixture);
-    uint32_t slot;
-    uint8_t *destination;
-    CHECK(fdm_kv_slot_acquire(&fixture.buffer, 1, 1024, 0, 1024, &slot, &destination) ==
-          FDM_KV_RECEIVE_ACCEPTED);
-    FDMKV_AppendHeader_t header = {
-        .magic = CEMU_FDM_KV_PACKET_MAGIC, .version = CEMU_FDM_KV_PACKET_VERSION,
-        .header_bytes = 512, .operation = FDM_KV_OP_APPEND,
-        .session_id = 17, .generation = 29, .request_id = 1,
-        .wire_bytes = 1024, .payload_bytes = 512, .head_count = 1, .token_count = 1,
-    };
-    /* 当前测试环境为小端；旧头仍走原解析和整包位图，不能被片段接口改变。 */
-    memcpy(destination, &header, sizeof(header));
-    CHECK(fdm_kv_slot_record(&fixture.buffer, slot, 0, 1024, 100) == FDM_KV_RECEIVE_READY);
-    CHECK(fixture.received_head == 1 && fixture.buffer.next_receive_id == 2);
-    CHECK(fdm_kv_slot_publish(&fixture.buffer, slot, 100));
-    CHECK(fdm_kv_slot_begin(&fixture.buffer, slot));
-    fixture.receive[slot].state = FDM_KV_RX_AGGREGATED;
-    CHECK(fdm_kv_slot_release(&fixture.buffer, slot));
-    CHECK(fixture.buffer.next_aggregate_id == 2);
-}
-
 int main(void)
 {
     test_concurrent_slots();
     test_reuse();
     test_invalid();
-    test_legacy();
     puts("fragment receive: PASS (control lifecycle; DMA/aggregation simulated)");
     return 0;
 }

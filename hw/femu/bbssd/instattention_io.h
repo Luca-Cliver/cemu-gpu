@@ -26,6 +26,7 @@ CemuKvStatus cemu_kv_io_create(const CemuKvMapConfig *config,
                              const CemuKvIoOps *ops, void *opaque,
                              CemuKvIo **result);
 void cemu_kv_io_destroy(CemuKvIo *io);
+CemuKvStatus cemu_kv_io_release_experiment(CemuKvIo *io, const CemuKvIdentity *owner);
 CemuKvStatus cemu_kv_io_register(CemuKvIo *io, const CemuKvIdentity *identity,
                                const CemuKvGeometry *geometry);
 CemuKvStatus cemu_kv_io_write(CemuKvIo *io, const CemuKvIdentity *identity,

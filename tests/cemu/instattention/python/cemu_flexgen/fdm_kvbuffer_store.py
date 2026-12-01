@@ -10,17 +10,24 @@ from threading import RLock, get_native_id
 import numpy as np
 from phase_profiler import profile_client_call, profile_scope, stack_profiler, profile_lock, request_context
 
-from _cemu_client import CemuClient, MemoryRange
+from _cemu_client import CemuClient, MemoryRange, URING_DEPTH
 
 BIND_DESCRIPTOR = struct.Struct("<4I3Q4IQ4I")
 BIND_MAGIC = 0x31424B46
-BIND_VERSION = 1
+BIND_VERSION = 4
 APPEND_HEADER = struct.Struct("<4I5Q4IQ2I")
-BUFFER_VERSION = 4
-BUFFER_HEADER_BYTES = 424
-RECEIVE_STATE_BYTES = 152
+DECODE_ROW = struct.Struct("<II")
+MAX_DECODE_ROWS = (512 - 96) // DECODE_ROW.size
+BUFFER_VERSION = 5
+BUFFER_HEADER_BYTES = 392
+RECEIVE_STATE_BYTES = 24
 MAX_DATA_MRS = 126
 DATA_MR_BYTES = 2**32 - 65536
+
+
+def sync_bank_bytes(write_bytes, command_bytes):
+    payload = write_bytes - 512
+    return max(command_bytes, payload + ((payload + 4095) // 4096) * 512)
 
 
 class FDM_KVbuffer:
@@ -42,14 +49,16 @@ class FDM_KVbuffer:
             batch_pages=256,
             aggregate_program="./build/fdm_kv_aggregate.so",
             profiler=None,
-            input_slots=0,
+            input_slots=2,
+            direct_pack=False,
+            gpu_prefill_pack=False,
+            full_head_appends=False,
     ):
-        self.protocol = os.getenv("CEMU_FDM_KV_PROTOCOL", "legacy")
-        if self.protocol not in ("fragment", "legacy"):
-            raise ValueError("CEMU_FDM_KV_PROTOCOL must be fragment or legacy")
+        if os.getenv("CEMU_FDM_KV_PROTOCOL", "fragment") != "fragment":
+            raise ValueError("The whole-packet KV protocol was removed")
         if isinstance(input_slots, bool) or not isinstance(input_slots, Integral) or input_slots not in (0, 1, 2):
-            raise ValueError("FDM input slots must be 0 (legacy), 1 or 2")
-        if self.protocol == "fragment" and input_slots == 0:
+            raise ValueError("FDM input slots must be 0 (auto), 1 or 2")
+        if input_slots == 0:
             input_slots = 2
         dimensions = (batches, layers, heads, microbatch_size, nvm_namespace_id, batch_pages)
         capacities = (max_tokens, meta_bytes, data_bytes)
@@ -76,12 +85,15 @@ class FDM_KVbuffer:
         if not 512 + 2 * layout.head_dim * layout.dtype.itemsize <= input_bytes <= min(data_bytes, DATA_MR_BYTES):
             raise ValueError("FDM KV input must fit its header and one K/V row within MR1")
         # 原应用整层包容量与设备片段槽容量分开，MR1 仍须容纳原 write。
-        self.slot_bytes = input_bytes
-        if self.protocol == "fragment":
-            self.slot_bytes = int(os.getenv("CEMU_FDM_FRAGMENT_BYTES", "1310720"))
-            if self.slot_bytes < 4608 or self.slot_bytes % 512:
-                raise ValueError("CEMU_FDM_FRAGMENT_BYTES must be 512-byte aligned and >= 4608")
-        if self.slot_bytes * max(1, input_slots) > min(data_bytes, DATA_MR_BYTES):
+        self.slot_bytes = int(os.getenv("CEMU_FDM_FRAGMENT_BYTES", "1310720"))
+        if self.slot_bytes < 4608 or self.slot_bytes % 512:
+            raise ValueError("CEMU_FDM_FRAGMENT_BYTES must be 512-byte aligned and >= 4608")
+        banks = os.getenv("CEMU_FDM_SYNC_BANKS", "0")
+        if banks not in ("0", "1") or (banks == "1" and input_slots != 2):
+            raise ValueError("CEMU_FDM_SYNC_BANKS must be 0 or 1; packed banks require two slots")
+        self.bank_write_bytes = input_bytes if banks == "1" else 0
+        self.bank_bytes = sync_bank_bytes(input_bytes, self.slot_bytes) if self.bank_write_bytes else self.slot_bytes
+        if self.bank_bytes * max(1, input_slots) > min(data_bytes, DATA_MR_BYTES):
             raise ValueError("all FDM input slots must fit within MR1")
 
         self.layout = layout
@@ -114,12 +126,12 @@ class FDM_KVbuffer:
         self.async_io = os.getenv("CEMU_FDM_IO_MODE", "sync") == "async"
         if os.getenv("CEMU_FDM_IO_MODE", "sync") not in ("sync", "async"):
             raise ValueError("CEMU_FDM_IO_MODE must be sync or async")
-        if self.async_io and (os.getenv("CEMU_IO_BACKEND") != "uring" or
-                              self.protocol == "legacy" and input_slots != 2):
-            raise ValueError("async FDM requires CEMU_IO_BACKEND=uring and legacy requires two input slots")
+        if self.async_io and os.getenv("CEMU_IO_BACKEND") != "uring":
+            raise ValueError("async FDM requires CEMU_IO_BACKEND=uring")
         self.inflight_packets = int(os.getenv("CEMU_FDM_MAX_INFLIGHT", "2")) if self.async_io else 1
         if not (2 if self.async_io else 1) <= self.inflight_packets <= 4096:
             raise ValueError("async CEMU_FDM_MAX_INFLIGHT must be between 2 and 4096")
+        self.client_queue_depth = URING_DEPTH if self.async_io else 1
         self.batch_pages = batch_pages
         self.aggregate_program = str(aggregate_program)
 
@@ -130,14 +142,29 @@ class FDM_KVbuffer:
         self._failure = None
         self._closed = False
         self._sealed = False
-        self._accepted = {}
+        # vLLM 每行总是提交全部 KV head；逐 head 的提交前缀由 C++ 校验。
+        self._accepted = None if full_head_appends else {}
         # 这是客户端提交前沿；异步模式下并非设备 MR0 中的 accepted。
         self._request_id = 1
         self._append_commands = 0
+        self._grouped_decode_packets = 0
         self._appended_head_tokens = 0
         self._max_packet = 0
         self._packet_trace = None
         self._payload_layout_phases = set()
+        self._packet_pool = None
+        self._gpu_prefill_pack = gpu_prefill_pack
+        self._gpu_prefill_packets = 0
+        if gpu_prefill_pack and not direct_pack:
+            raise ValueError("GPU prefill requires prepared packet writes")
+        if direct_pack:
+            from _cemu_client import KvPacketPool
+            # 已进 SQ 但未获内核额度的包仍持有源；槽只在首次使用时分配内存。
+            self._packet_pool = KvPacketPool(self.client_queue_depth + int(self.async_io))
+        detailed = stack_profiler(self.profiler)
+        if detailed is not None:
+            detailed.record_metadata_once("fdm.kv_pack_mode", "gpu_prefill" if gpu_prefill_pack else
+                                          "direct" if direct_pack else "legacy")
 
     def open(self):
         with self._lock:
@@ -154,20 +181,14 @@ class FDM_KVbuffer:
                     self.control_path,
                     self.namespace_path,
                 )
-                if self.input_slots:
-                    self._rsid = self._client.create_memory_ranges(self.ranges, pinned=True)
-                else:
-                    self._rsid = self._client.create_memory_ranges(self.ranges)
+                self._rsid = self._client.create_memory_ranges(self.ranges, pinned=True)
                 self._client.load_program(
                     f"fdm_kv_{self.session_id:016x}", self.aggregate_program,
                     "fdm_kv_aggregate",
                 )
                 self._client.activate_program()
-                if self.protocol == "fragment":
-                    self._client.bind_fdm_kv_buffer(self._binding_descriptor(),
-                        write_bytes=self.input_bytes, max_inflight=self.inflight_packets)
-                else:
-                    self._client.bind_fdm_kv_buffer(self._binding_descriptor())
+                self._client.bind_fdm_kv_buffer(self._binding_descriptor(),
+                    write_bytes=self.input_bytes, max_inflight=self.inflight_packets)
                 self.registered = True
             except BaseException as error:
                 self._failure = error
@@ -177,19 +198,14 @@ class FDM_KVbuffer:
 
     def _binding_descriptor(self):
         descriptor = BIND_DESCRIPTOR.pack(
-            BIND_MAGIC, 4 if self.protocol == "fragment" else 3 if self.async_io else 2 if self.input_slots else BIND_VERSION, self.nvm_namespace_id, self.batch_pages,
+            BIND_MAGIC, BIND_VERSION, self.nvm_namespace_id, self.batch_pages,
             self.session_id, self.generation, self.slot_bytes,
             self.batches, self.layers, self.heads, self.layout.head_dim,
             self.max_tokens, self.layout.channels_per_page, self.layout.dtype.itemsize,
             self.layout.page_bytes, 0,
         )
-        if self.protocol == "fragment":
-            return descriptor + struct.pack("<4I3Q", self.input_slots, 3,
-                2 if self.async_io else 1, 65536, self.max_tokens, 0, 0)
-        if self.async_io:
-            return descriptor + struct.pack("<2I6IQ", self.input_slots, 2,
-                2, 0, self.inflight_packets, 65536, 1, 96, self.max_tokens)
-        return descriptor + struct.pack("<2I", self.input_slots, 1) if self.input_slots else descriptor
+        return descriptor + struct.pack("<4I3Q", self.input_slots, 3,
+            2 if self.async_io else 1, 65536, self.max_tokens, self.bank_write_bytes, 0)
 
     def close(self):
         with self._lock:
@@ -197,7 +213,7 @@ class FDM_KVbuffer:
             if self._client is not None:
                 if self.registered:
                     try:
-                        if self._failure is None and self._accepted and not self._sealed:
+                        if self._failure is None and self._append_commands and not self._sealed:
                             self.drain()
                     except BaseException as error:
                         completion_error = error
@@ -213,6 +229,7 @@ class FDM_KVbuffer:
             self._rsid = None
             self.registered = False
             self._closed = True
+            self._packet_pool = None
             if self._packet_trace is not None:
                 self._packet_trace.close()
                 self._packet_trace = None
@@ -234,7 +251,7 @@ class FDM_KVbuffer:
 
     def _write_packet(self, operation, payload=b"", batch=0, layer=0,
                       head_first=0, head_count=0, token_first=0, token_count=0, phase="drain",
-                      batch_count=0):
+                      batch_count=0, decode_rows=()):
         if self._request_id >= 2**64 - 1:
             raise OverflowError("FDM packet sequence exhausted")
         wire_bytes = (512 + len(payload) + 511) // 512 * 512
@@ -242,22 +259,30 @@ class FDM_KVbuffer:
             raise ValueError("FDM KV packet exceeds application input capacity")
         with profile_scope(stack_profiler(self.profiler), phase + ".fdm_packet_pack_wall", wire_bytes):
             header = APPEND_HEADER.pack(
-                0x31564B46, 2, 512, operation, self.session_id, self.generation,
+                0x31564B46, 3 if decode_rows else 2, 512, operation, self.session_id, self.generation,
                 self._request_id, wire_bytes, len(payload), batch, layer,
                 head_first, head_count, token_first, token_count, batch_count,
             )
-            packet = (header.ljust(512, b"\0") + payload).ljust(wire_bytes, b"\0")
+            if decode_rows:
+                header += b"".join(DECODE_ROW.pack(*row) for row in decode_rows)
+            if self._packet_pool is not None and operation == 1:
+                writer, args = self._client.write_kv_packet, (header, payload)
+            else:
+                packet = (header.ljust(512, b"\0") + payload).ljust(wire_bytes, b"\0")
+                writer, args = self._client.write_range, (1, packet, 0)
         started = time.perf_counter_ns() if self._packet_trace is not None else 0
         success = False
         try:
-            profile_client_call(self.profiler, phase + ".fdm_write", self._client.write_range, 1, packet, 0)
+            profile_client_call(self.profiler, phase + ".fdm_write", writer, *args)
             success = True
         finally:
             if self._packet_trace is not None:
                 finished = time.perf_counter_ns()
                 self._packet_trace.write(json.dumps(dict(version=1, tid=get_native_id(),
                     session=self.session_id, packet_id=self._request_id, phase=phase,
-                    protocol=self.protocol, packet_id_scope="application",
+                    protocol="fragment", packet_id_scope="application",
+                    batch=batch, layer=layer, token_first=token_first, payload_bytes=len(payload),
+                    decode_rows=decode_rows,
                     bytes=wire_bytes, start_ns=started, end_ns=finished, success=success,
                     completion_boundary="submission" if self.async_io and operation != 2 else "write_return",
                     request=request_context(self.profiler))) + "\n")
@@ -304,43 +329,83 @@ class FDM_KVbuffer:
             profiler.trace_interval(metric, start, end)
         return payload
 
-    def append_batch(self, first_stream, token, keys, values):
-        keys, values = (np.ascontiguousarray(array, dtype=self.layout.dtype) for array in (keys, values))
+    @property
+    def decode_row_capacity(self):
+        return min(MAX_DECODE_ROWS, (self.input_bytes - 512) //
+                   (2 * self.heads * self.layout.head_dim * self.layout.dtype.itemsize))
+
+    def append_batch(self, first_stream, token, keys, values, *, prepared=None, decode_rows=()):
+        if prepared is None:
+            keys, values = (np.ascontiguousarray(array, dtype=self.layout.dtype) for array in (keys, values))
+        elif (not self._gpu_prefill_pack or (token != 0 and not decode_rows) or keys.dtype != self.layout.dtype or
+              values.dtype != keys.dtype or len(prepared) != keys.nbytes + values.nbytes):
+            raise ValueError("invalid prepared KV packet")
         if (type(first_stream) is not int or type(token) is not int or keys.ndim != 3 or
                 keys.shape != values.shape or keys.shape[2] != self.layout.head_dim or
                 not keys.shape[0] or not keys.shape[1] or first_stream < 0 or
-                first_stream + keys.shape[1] > self.buffer_streams or token < 0 or
+                first_stream >= self.buffer_streams or token < 0 or
                 token + len(keys) > self.max_tokens):
             raise ValueError("FDM APPEND requires bounded [tokens, heads, head_dim] K/V")
         with profile_lock(self.profiler, "prefill.store" if token == 0 else "decode.store", self._lock):
             self.check_ready()
-            if self._sealed or any(self._accepted.get(head, 0) != token
-                                  for head in range(first_stream, first_stream + keys.shape[1])):
-                raise ValueError("FDM APPEND must extend each head's accepted prefix")
             batch, layer, head = self._coordinate(first_stream)
             columns = keys.shape[1]
-            if columns <= self.heads - head:
+            if decode_rows:
+                # vLLM 的 store 仍按单序列编址；包内行顺序与调度顺序一致。
+                if (self.microbatch_size != 1 or head or len(keys) != 1 or
+                        len(decode_rows) > self.decode_row_capacity or decode_rows[0] != (batch, token) or
+                        columns != len(decode_rows) * self.heads or
+                        len({slot for slot, _ in decode_rows}) != len(decode_rows) or
+                        any(not 0 <= slot < self.batches or not 0 < start < self.max_tokens
+                            for slot, start in decode_rows)):
+                    raise ValueError("invalid Decode row coordinates")
+                batch_count, head_count = len(decode_rows), self.heads
+            elif columns <= self.heads - head:
                 batch_count, head_count = 1, columns
             elif head == 0 and columns % self.heads == 0:
                 batch_count, head_count = columns // self.heads, self.heads
             else:
                 raise ValueError("FDM layer packet must contain a rectangular batch/head range")
-            if batch_count > self.microbatch_size - batch % self.microbatch_size:
+            if not decode_rows and batch_count > self.microbatch_size - batch % self.microbatch_size:
                 raise ValueError("FDM layer packet cannot cross a layer/microbatch boundary")
+            if self._sealed:
+                raise ValueError("FDM APPEND after terminal drain")
+            prefixes = ()
+            if self._accepted is None:
+                if head or head_count != self.heads:
+                    raise ValueError("full-head APPEND requires every KV head")
+            else:
+                if decode_rows:
+                    prefixes = [((slot * self.layers + layer) * self.heads, self.heads, start)
+                                for slot, start in decode_rows]
+                else:
+                    prefixes = ((first_stream, columns, token),)
+                if any(self._accepted.get(stream, 0) != start
+                       for base, width, start in prefixes for stream in range(base, base + width)):
+                    raise ValueError("FDM APPEND must extend each head's accepted prefix")
             payload_bytes = keys.nbytes + values.nbytes
             if (512 + payload_bytes + 511) // 512 * 512 > self.input_bytes:
                 raise ValueError("FDM layer packet exceeds input capacity; increase input_bytes")
             phase = "prefill" if token == 0 else "decode"
             try:
                 detailed = stack_profiler(self.profiler)
-                with profile_scope(detailed, phase + ".kv_payload_pack_wall", payload_bytes):
-                    payload = self._pack_payload(keys, values, phase, detailed)
+                payload = prepared
+                if payload is None:
+                    with profile_scope(detailed, phase + ".kv_payload_pack_wall", payload_bytes):
+                        if self._packet_pool is not None:
+                            payload = self._packet_pool.pack(keys, values)
+                        else:
+                            payload = self._pack_payload(keys, values, phase, detailed)
                 self._write_packet(1, payload, batch, layer, head, head_count, token, len(keys),
-                                   phase, batch_count=batch_count)
+                                   phase, batch_count=batch_count, decode_rows=decode_rows)
                 self._append_commands += 1
+                self._grouped_decode_packets += bool(decode_rows)
+                if prepared is not None and not decode_rows:
+                    self._gpu_prefill_packets += 1
                 self._appended_head_tokens += columns * len(keys)
-                for stream in range(first_stream, first_stream + columns):
-                    self._accepted[stream] = token + len(keys)
+                for base, width, start in prefixes:
+                    for stream in range(base, base + width):
+                        self._accepted[stream] = start + len(keys)
             except BaseException as error:
                 self._failure = error
                 raise
@@ -426,22 +491,26 @@ class FDM_KVbuffer:
                               "inflight_blocks", "peak_inflight_blocks", "pending_ready_ns"),
                              struct.unpack_from("<11Q", header, 264)))
             sealed, failed = struct.unpack_from("<2I", header, 184)
-            bitmap_bytes = (self.slot_bytes // 4 + 7) // 8
-            head_offset = (size + RECEIVE_STATE_BYTES + bitmap_bytes + 7) // 8 * 8
-            aligned = head_offset // 512 * 512
-            head = self._client.read_range_bytes(0, (head_offset - aligned + 40 + 511) // 512 * 512, aligned)
+            head_offset = size + RECEIVE_STATE_BYTES
             stats.update(zip(("accepted_stream0", "token_k", "channel_k", "token_v"),
-                             struct.unpack_from("<4Q", head, head_offset - aligned)))
-            stats.update(sealed=sealed, failed=failed, memory_bytes=self.meta_bytes + self.data_bytes,
-                         protocol=self.protocol, input_bytes=self.input_bytes,
+                             struct.unpack_from("<4Q", header, head_offset)))
+            stats.update(session_id=self.session_id, generation=self.generation,
+                         sealed=sealed, failed=failed, memory_bytes=self.meta_bytes + self.data_bytes,
+                         protocol="fragment", input_bytes=self.input_bytes,
                          slot_bytes=self.slot_bytes, input_slots=self.input_slots,
-                         input_pool_bytes=self.slot_bytes * max(1, self.input_slots),
-                         device_append_command_unit="fragment" if self.protocol == "fragment" else "application_packet",
-                         device_fragment_commands=stats["append_commands"] if self.protocol == "fragment" else 0,
+                         bank_bytes=self.bank_bytes, sync_banks=bool(self.bank_write_bytes),
+                         input_pool_bytes=self.bank_bytes * max(1, self.input_slots),
+                         device_append_command_unit="fragment",
+                         device_fragment_commands=stats["append_commands"],
                          client_append_commands=self._append_commands,
+                         client_grouped_decode_packets=self._grouped_decode_packets,
+                         client_kv_pack_mode="gpu_prefill" if self._gpu_prefill_pack else
+                         "direct" if self._packet_pool is not None else "legacy",
+                         client_gpu_prefill_packets=self._gpu_prefill_packets,
                          client_appended_head_tokens=self._appended_head_tokens,
                          client_append_batch_max_bytes=self._max_packet,
-                         client_append_queue_depth=self.inflight_packets,
+                         client_append_queue_depth=self.client_queue_depth,
+                         kernel_append_inflight_limit=self.inflight_packets,
                          client_append_peak_inflight=None if self.async_io else int(bool(self._append_commands)),
                          completion_policy="consumed" if self.async_io else "received",
                          client_frontier="submitted" if self.async_io else "received")

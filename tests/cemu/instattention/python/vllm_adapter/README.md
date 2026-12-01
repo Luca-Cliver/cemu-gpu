@@ -6,8 +6,94 @@ Guest 安装脚本单独固定 cu129 提交 `77154ca6116ae34cbfe314beef1016bde9b
 原实现基线的 cu129 metadata 返回 404，cu130 wheel 存在；不把新源码与旧二进制混用。
 用户提供的 Guest 日志显示驱动为 550.163.01，与 Host 的 575 不同；cu129 环境正在安装，
 仍需脚本末尾的真实 CUDA 运算和模型测试验证，接口检查不等于端到端验收。
-这是首版实验适配器。设备链路已通过 CPU QEMU qtest，OPT MHA/Llama GQA 的整批设备 CUDA 测试也已通过；真实 vLLM + Llama/OPT + Guest/Host CUDA
-端到端尚未运行，不应将 qtest 结果写成完整模型或性能验证结果。
+OPT-13B 的 B8/P1024/D16 同步与异步全流程已有基线。Llama GQA 的设备测试不代替真实
+权重验收；下述 smoke 和正式实验分别保留结果，不覆盖 OPT 日志。
+
+## 模型选择与功能验收
+
+不传 `CEMU_VLLM_MODEL` 时仍选择 OPT-13B，原 B8 配置、Softmax 表和日志目录命名不变。
+Host 的 `CEMU_VLLM_MODEL` 是本地 checkpoint 目录名，例如 `TinyLlama-1.1B` 或
+`OPT-125M`；Guest 从本轮 `launch-settings.txt` 读取，不需要再传模型名。
+层数、Q/KV 头数、头维度从该模型配置解析，不按目录名选择几何。新模型先跑
+`smoke` 与原生 vLLM 比对，再跑 B8 trace。下面以 Meta-Llama-3.1-8B 为例。
+使用已安装匹配模块的 vLLM Guest、完整本地权重和独占 A100；每次启动使用新 NVM。
+
+Host（在工作区根目录，先关闭占用同一 GPU/系统盘的旧 VM）：
+
+```bash
+sudo env CEMU_VLLM_MODEL=Meta-Llama-3.1-8B CEMU_VLLM_TEST_PROFILE=smoke \
+  CEMU_NATIVE_KERNEL="$PWD/linux-cemu/arch/x86/boot/bzImage" CEMU_NATIVE_SLOT_TRACE=1 \
+  bash CEMU/femu-scripts/run-vllm-opt-test.sh
+```
+
+Guest（root）：
+
+```bash
+mkdir -p /root/CEMU
+mountpoint -q /root/CEMU || mount -t 9p -o ro,trans=virtio,version=9p2000.L cemusrc /root/CEMU
+CEMU_FDM_IO_MODE=sync bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh
+```
+
+smoke 使用同一 FP16 checkpoint 和同一句话，分别加载 native vLLM 和全选择 CEMU
+（B1、4 个输出 token、3 次 Decode、96 次 EXEC）。比较 greedy token ID 并验证 APPEND 和 drain；
+这是功能检查，不验证所有 logits，不作为性能数据。
+
+正式实验：关机后将上面 Host 的 `smoke` 换成 `b8-p1024-d16`，Guest 仍用同一命令。
+保留与 OPT 相同的设备、FDM 容量和采样方式；按 Llama 的 32 层、32 Q 头、8 KV 头重标定。
+同步轮结果写在 `/root/cemu-logs/vllm-llama31-8b-b8-p1024-d16.*`。从该轮的实际目录
+把 `softmax.json` 复制到持久 Guest 系统盘（例如 `/root/llama-b8-softmax.json`），然后
+关机、按相同 Host 配置重启，在新 Guest 挂载源码并执行：
+
+```bash
+CEMU_FDM_IO_MODE=async CEMU_FDM_MAX_INFLIGHT=2 \
+  bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh /root/llama-b8-softmax.json
+```
+
+`CEMU_FDM_MAX_INFLIGHT` 限制同一 FDMFS inode 已准入、未完成的 KV 包，不再限制用户提交 SQE。
+例如额度为 2 时，第 3 个 APPEND 可以提交返回，io-wq 在 FDMFS 等额度。共享 transport
+仍最多跟踪 64 个在途请求，满时提交方会等待；每个写请求保留自己的源直到 CQE。
+源池按需增长，Prefill 最多需为 64 个未完成包和当前一批保留 pinned 内存。
+EXEC 的 KV 就绪检查不变，终止 DRAIN 仍须等待所有先前的写完成。
+
+两轮均预期 4352 次应用 APPEND、512 次 Decode EXEC、2,129,920 个追加 head-token
+（8 请求 × 32 层 × 8 KV 头 × 1040 token）；设备片段数按 trace 核对，不要求两轮相等。请比较 Llama 自己的
+同步和异步结果，不与 OPT 的输出 token 或 Softmax 表混用。
+
+**Llama 同步 Prefill 长度对照**：Host 均使用上述 `b8-p1024-d16` **设备**配置，
+加 `CEMU_FDM_FRAGMENT_COPY_ONLY=on CEMU_NATIVE_SLOT_TRACE=1`。每档重新启动 QEMU，
+Guest 选择 `CEMU_VLLM_PROMPT_LENGTH=256`、`1024`（默认）或 `2048`，
+同时设置 `CEMU_FDM_IO_MODE=sync CEMU_IO_BACKEND=ioctl CEMU_VLLM_KV_PACK=direct
+CEMU_FDM_LARGE_FRAGMENTS=1 CEMU_VLLM_STACK_TRACE=1 CEMU_VLLM_SYNC_DELIVERY=1`。
+不提供之前不同长度的 Softmax 表；脚本按实际长度标定。三档的 token 预算分别为
+2048、8192、16384，均要求 B8 在一个 Prefill 步内完成，后续仍为 16 个 Decode 步。
+每档 Prefill 都是 256 个应用写，有效 KV 分别为 256 MiB、1 GiB、2 GiB。
+对比各实验目录 `delivery.txt` 中的实际片段数、设备区间外 ms/GiB 和两种阶段占比
+（整层 KV 交付窗口，以及 pwrite 中设备区间外时间），不要把两者相加。
+
+**多模型 KV trace**：Host 启动时选择模型；两个模型使用相同 B8/D16、copy-only 和 slot trace 配置：
+
+```bash
+sudo env CEMU_VLLM_MODEL=OPT-13B CEMU_VLLM_TEST_PROFILE=b8-p1024-d16 \
+  CEMU_FDM_FRAGMENT_COPY_ONLY=on CEMU_NATIVE_SLOT_TRACE=1 bash CEMU/femu-scripts/run-vllm-opt-test.sh
+```
+
+切换到 Llama 时，先正常关闭上一台 Guest，再把 Host 命令的模型改为 `Meta-Llama-3.1-8B`。
+在干净的 namespace 执行 `bash /root/CEMU/femu-scripts/vllm-kv-trace-suite.sh both`。
+脚本按 checkpoint 上下文筛选 P256、P1024、P2048，保留 17 个输出位置；因此本地
+TinyLlama-1.1B、OPT-125M 和 OPT-13B 默认测前两档。每档先同步再异步；例如 `sync 256`
+只测一轮。固定 GPU Prefill 整序、双输入 bank、大片段上限、D16；每档两种模式
+共用该长度的标定并核对 token。成功 drain 后复用 VM，不强制清理失败会话。
+
+`/root/cemu-logs/kv-trace-suite.*/index.tsv` 索引每轮的原始目录与精简目录。
+精简目录的 `app-append.csv` 是应用调用节奏（Guest 时钟，异步结束为提交返回）；
+`received-fragments.csv` 是设备实际收到的 APPEND 命令、槽号及长度（设备虚拟时钟）。
+两表按应用包号关联；该编号是按会话和 KV 坐标离线匹配的，不是 NVMe 命令字段。
+两表时间原点独立，不要直接相减。只导出元数据、不保存真实 KV；Q/mean、EXEC、结果读回等
+不计入这两个 CSV。原始目录另保留同步 syscall/SQ/CQ 或异步 uring 完成记录以及设备 trace。
+此采集不额外同步 GPU 来测 KV-ready，不把应用调用起点解释为 GPU 就绪。
+同 P1024 下，Llama 每层每条序列写 4 MiB Prefill KV，OPT 写 20 MiB；
+Decode 分别为 4 KiB 和 20 KiB。均为有效 FP16 K+V，不含片段头。
+两种模型分别标定 Softmax；跨模型对照写入尺寸和频率，不比较输出 token 是否相同。
 
 ## 调用路径
 
@@ -30,7 +116,41 @@ vLLM OPTAttention:   qkv_proj → Attention.forward
   可关闭逐步 trace 回读。新增 ragged batch 描述，CPU/CUDA 算子按逐序列 top-k 和紧凑偏移
   执行整批 exact QK/PV；保留 SparF 算法与旧等长 batch ABI。
 
-Prefill 和 Decode 都按请求、层调用一次 `append_batch`，保存传入 Attention 的 K/V（Llama 的 K 已应用 RoPE；OPT 使用上层位置 embedding）。
+默认 `CEMU_VLLM_DECODE_APPEND=sequence`：Prefill 和 Decode 都按请求、层调用一次 `append_batch`。
+实验模式 `CEMU_VLLM_DECODE_APPEND=layer`：Prefill 不变；纯单 token Decode 将本层各行按调度顺序打成一包。
+应用头 v3、片段头 v2 均携带小端 `(slot:u32, token_first:u32)` 表；每片可独立落页，不修改 NVMe 命令。
+混合批、单行、超过 52 行或超过 input 写容量时沿用逐序列写。启用前需配套更新 Guest 内核、客户端、QEMU 和聚合算子。
+固定 OPT-13B B8/P1024/D16 应为 Prefill 320 包、Decode 640 包、640 EXEC；和 sequence 模式比较时复用标定并逐行核对输出 token。
+
+在相同的固定 batch、`layer` 提交模式下，用 `CEMU_VLLM_BATCH_MEAN=0`（默认）和
+`=1` 对照 CPU 端的 V 累加与求均值。开启时每层按序列槽连续保存 FP64 和；
+按槽顺序的整批 Decode 一次累加，等长时一次除法输出 FP16 mean。重排时仍逐行计算，
+不复制或重排 KV。批量快路径的 `decode.value_sum_wall` 是每层一次而非每行一次，
+应比较累计耗时，不直接比较每次均值。该选项不改变 APPEND、EXEC 和设备协议。
+
+**B16 等待实验**：在同一 Host 启动命令中将 `CEMU_VLLM_TEST_PROFILE` 改为
+`b16-p1024-d16`，保留 OPT-13B、copy-only、slot trace 和 32 LUN。该配置将 FDM
+扩到 32 GiB，native page limit 扩到 8,388,608；模型和 NAND 时延不变。Guest 运行
+`CEMU_VLLM_DECODE_APPEND=layer bash /root/CEMU/femu-scripts/vllm-kv-trace-suite.sh async 1024`。
+单独标定 B16 Softmax，不用 B8 的标定。预期 Prefill 640 次 APPEND；每次 Decode APPEND
+有效 KV 为 320 KiB，仍是 640 次 APPEND、640 次 EXEC。紧凑日志的 `exec-waits.txt`
+区分实际等 Q/KV 的请求数；KV 等待时间从首次条件等待至重新持锁检查完毕，采用设备虚拟时钟。
+P95 仅统计等过 KV 的 EXEC，占比的分母是设备首个 EXEC SQ 到末个 EXEC CQ，不是 Guest Decode wall。
+
+**OPT-13B B32/P512/D16**：同一 B16 设备配置、前一轮已释放 namespace 时，无需重启或扩容。
+Guest 执行 `CEMU_VLLM_GUEST_MODEL=OPT-13B CEMU_VLLM_BATCH_MEAN=0 CEMU_VLLM_DECODE_APPEND=layer bash /root/CEMU/femu-scripts/vllm-kv-trace-suite.sh async 512`。
+P512 在这个设备配置下显式选择 B32，省略长度仍为 B16/P1024。Prefill 为
+32×512 tokens、1,280 次 APPEND；Decode 每层每步写 640 KiB KV，整层共 640 次 APPEND、
+640 次 EXEC。改为 `CEMU_VLLM_DECODE_APPEND=sequence` 后 Decode 为 20,480 次 APPEND，
+有效字节数和 EXEC 数不变。应用写次数不等于设备命令数，以 trace 为准。
+
+复用上述 B16 Guest 测 TinyLlama：等前一轮结束、namespace 已释放后，运行
+`CEMU_VLLM_GUEST_MODEL=TinyLlama-1.1B CEMU_VLLM_DECODE_APPEND=layer bash /root/CEMU/femu-scripts/vllm-kv-trace-suite.sh async 1024`。
+这只切换本轮 checkpoint；Host 启动记录不改，实际模型写进本轮 workload-settings 和 result。
+使用 TinyLlama 自己的 B16 Softmax 标定。22 层、4 KV heads、head_dim=64 时，预期
+Prefill 352 包（每包 1 MiB KV），Decode 352 包（每包 16 KiB KV）、352 次 EXEC。
+
+两模式都保存传入 Attention 的 K/V（Llama 的 K 已应用 RoPE；OPT 使用上层位置 embedding）。
 设备继续调用 `fdm_kv_aggregate.so` 聚合、维护三布局缓冲、聚块下放和处理 DRAM/NAND 读取。
 APPEND 的 `stream_base = kv_slot × layers × kv_heads`；Decode EXEC 携带整批
 `(kv_slot, valid_tokens, top_k, history_offset, selected_offset)`，Q/output 行顺序沿用 vLLM。
@@ -64,7 +184,8 @@ APPEND 的 `stream_base = kv_slot × layers × kv_heads`；Decode EXEC 携带整
 
 ## 首版范围
 
-FP16、Llama/OPT、head_dim=128、单 GPU/单 CSD、完整 Prefill、逐 token Decode、eager。
+FP16、标准因果 Llama/OPT、单 GPU/单 CSD、完整 Prefill、逐 token Decode、eager。
+头维度必须适合 Flash Prefill，且每个 FP16 向量必须整除 4096 B 页，维度须整除成完整的通道组。
 可在固定容量会话中处理多请求、变长和 batch 换行；`request_capacity` 是整个会话的累计请求
 容量，不仅是并发数。完成/取消后不会重用设备 KV slot；重新创建 worker 仅能新建软件会话，
 不会回收 NVM 中旧任务的页映射或物理块。容量消耗会跨软件会话累积。
@@ -206,7 +327,8 @@ cd /root
 
 本地 OPT-13B 为 40 层、40 Q heads、40 KV heads、head_dim=128。vLLM OPTAttention
 把未缩放 Q 交给 Attention，scale=1/sqrt(128)，与旧 FlexGen 入口的 scale=1 默认值不同。
-OPT-125M 的 head_dim=64，当前 backend 会明确拒绝，不能只改模型名称运行。
+OPT-125M（12 个 KV 头）和 TinyLlama-1.1B（4 个 KV 头）都是 64 维；
+每层每序列每 Decode token 的有效 FP16 K+V 分别为 3072 B 和 1024 B，不含头和填充。
 
 已准备 `experiments/configs/vllm_opt13b_cemu.json`：两请求、上下文上限 128、完整 Prefill、
 4-token 短生成；top_r=128、compression_ratio=1 先使用全选择数值对照。
@@ -264,7 +386,9 @@ HPET 读时钟开销较高，A/B 应保持相同计时模式。
 | `timing.phases.prefill/decode/mixed` | 每个同步 batch 从 runner execute 开始，到 sample_tokens 返回 CPU 结果；总时长、步数、平均每步时长 |
 | `*.execute_host_wall`, `*.sample_host_wall` | Guest CPU 调用的 HPET 耗时（字段 host 指调用端，不是 QEMU 宿主机）；GPU 可能在 sampling 等待时才完成 |
 | `*.attention_host_wall` | 所有层适配器 Attention 调用的累计 Guest HPET 耗时 |
-| `*.append_wall`, `*.value_sum_wall` | KV 下放，以及 CPU V 累计值更新 |
+| `*.append_wall` | 每包 KV APPEND 的调用耗时；异步时止于提交返回，不是设备完成 |
+| `prefill.layer_append_span_wall` | 纯 Prefill 每层从进入发包循环到最后一包调用返回，含额度等待，不含后续求和；与逐包指标嵌套 |
+| `*.value_sum_wall` | SparF 算法的 CPU 求和，计入阶段墙钟，不计入 I/O 或组包 |
 | `decode.mean_and_rows_wall`, `decode.metadata_wall` | mean、逐序列长度/slot 与命令元数据准备 |
 | `*.d2h_enqueue_wall`, `*.d2h_wait_wall`, `*.h2d_enqueue_wall` | Guest GPU/CPU 数据搬运提交及原有完成等待 |
 | `decode.fdm_write_wall`, `decode.execute_wait_wall`, `decode.output_read_wall` | 写 Q/mean、同步 EXEC、结果回读 |
@@ -278,6 +402,31 @@ HPET 读时钟开销较高，A/B 应保持相同计时模式。
 步数按 batch 统计，并非请求数；本测试正常应为一个 Prefill step、三个 Decode steps。
 这些指标嵌套/重叠，不能直接求和。worker step 不包含其外部全部调度、分词、IPC 开销，
 也不等于用户视角 TTFT；未单独测得的剩余耗时不能一概叫作软件开销。
+
+纯 Prefill 先提交本层所有序列的 APPEND，再逐序列归约 V（FP64 累加，不拼接、不跨序列求和）。
+异步仍受原在途额度限制；最后一包提交后无需等 CQE 才开始求和。同步仍逐包等写返回。
+离开本层时所有累计值都已就绪；Decode 和混合 batch 保持逐包更新顺序。
+
+vLLM 默认使用 `CEMU_VLLM_KV_PACK=direct`。D2H 仍写 pinned staging；
+CPU 直接把 K、V 转置写入最终对齐的 APPEND 源缓冲，单 token 时每个 K/V 只需一次连续复制。
+源缓冲按需增长并复用；同步写返回或异步 CQE 后才可覆写。线格式、片段头和设备行为不变。
+设置 `CEMU_VLLM_KV_PACK=legacy` 可在相同 I/O 模式下对照原打包路径。比较
+`*.kv_payload_pack_wall`、`*.append_wall` 和阶段墙钟；direct 不再产生旧的 `join_wall`。
+
+可选 `CEMU_VLLM_KV_PACK=gpu_prefill`：纯 Prefill 时，GPU 将每条请求的 K、V 排成
+`[2, kv_heads, tokens, head_dim]`，一次 D2H 写入最终源缓冲的 payload。CPU 等 D2H
+完成后填写原包头，从同一缓冲的 V 视图求和；不再另做整包 CPU 拷贝。混合 batch 和
+Decode 仍走 direct。GPU 工作区按最大单包复用；Host 包池按需锁页，容量为最大 batch
+请求数加在途额度，首次分配在 Prefill 墙钟内。该选项不改变 I/O 模式和设备协议。
+
+对照时使用同一模型、输入、标定和 I/O 配置，仅切换 `direct` / `gpu_prefill`。
+B8 正式脚本会检查 `client_gpu_prefill_packets == 8 * layers`；两轮还应逐请求比对输出
+token。看 Prefill 墙钟与 generate + drain 判定收益；详细模式另列
+`prefill.gpu_payload_pack.cuda_stream` 与 `prefill.packet_d2h.cuda_stream`，
+两者是 GPU 时钟诊断，不能与 Guest 墙钟相加。
+在已有 B8 Guest 内运行 `bash /root/CEMU/femu-scripts/vllm-prefill-pack-ab.sh`
+会依次运行两轮、复用首轮标定并比对 token；可传入已有的匹配标定文件。默认异步双槽，
+设置 `CEMU_FDM_IO_MODE=sync CEMU_IO_BACKEND=ioctl` 可对照同步路径。
 
 设备明细自动从 `--device-timeline /root/cemu-logs/device-timeline.jsonl` 读取。
 启动脚本已开启此 Host 时间线；入口仅读取 generate 开始后新增的记录，并核对
@@ -374,6 +523,37 @@ Worker 外部的 frontend 调度/IPC 不在该 Decode 分母内，`generate_seco
 需要检查采集扰动时，在新的同配置 Guest 会话执行
 `CEMU_VLLM_STACK_TRACE=0 bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh /path/to/softmax.json`。
 这关闭 Guest 精细采集，保留 basic 阶段计时及 Host 诊断；不是所有计时都关闭的实验。
+
+## 同步 KV 交付计时（B8）
+
+已有 B8 同步实验只要同时保留了 `trace/`、`fdm-slots.jsonl` 和
+`result.json`，可以离线运行 `python3 experiments/sync_kv_delivery.py RUN`；
+加 `--samples FILE.jsonl` 可导出每个 APPEND。旧日志以 D2H 开始入队为代理起点，
+不能回推出 GPU 生成 KV 的时刻。
+
+要测 GPU 就绪起点，启动新的同配置 QEMU 时设置 `CEMU_NATIVE_SLOT_TRACE=1`；
+Guest 使用 `CEMU_FDM_IO_MODE=sync CEMU_IO_BACKEND=ioctl CEMU_VLLM_STACK_TRACE=1 CEMU_VLLM_SYNC_DELIVERY=1 bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh`
+（可传入该模型已有的标定文件）。这会在每次真实层调用的生产流上记录并同步 CUDA 事件，
+用 Host 观察到事件完成的时刻作为起点。每层同步本身有扰动，不作为默认性能基线。
+结果在实验目录的 `delivery.txt`。
+
+FDM 输入带宽对照：Host 启动器默认 `CEMU_FDM_FRAGMENT_COPY_ONLY=off`（保留
+`bytes/2` ns）；设为 `on` 只取消每个 KV 输入片段 DMA 后附加的这段延迟，不改变
+PRP 拷贝、输入校验、已存在的 deadline、聚合或 NAND。每轮启动新的 QEMU，其他配置、
+Softmax 标定和 trace 开关保持相同。用 `launch-settings.txt` 确认生效。
+同步交付报告末尾列出 Prefill 的 CUDA D2H、CPU 组包、设备 PRP DMA、
+实际 pwrite 时间，以及扣除逐包设备区间并集后的估算。时间来自不同时钟，不能相加；
+带宽分子除 DMA 使用含片段头的线长外都是 KV 有效字节。旧 direct 完整日志也可用
+`python3 experiments/sync_kv_delivery.py RUN --require-ready --prefill-costs` 重算。
+
+终点为该包最后一个片段在设备上的 `received`（DMA 及输入校验完成）；
+不是写模型 deadline、聚合完成、系统调用返回或 NAND 完成。仅对同步策略，在 HPET
+与设备虚拟时间等速的前提下，用 syscall 进入/退出、首片入队到末片接收的设备内时长、
+末片接收到最后完成的设备内时长夹住终点，并为 ftrace 文本时间保留 1 µs 精度余量；
+不直接相减两个时钟的绝对值。结果是区间，不是精确跨时钟时间戳。
+一层 8 个请求共享 D2H，decode 同时拷 Q；D2H 窗口含等待及 host 工作，不是纯 PCIe 时间。
+后排请求等前包发送及 value sum 的时间单列，不能算作本包打包时间。
+只有同层末包延迟用于计算阶段占比，不累加 8 个重叠的延迟。
 
 ## 无 GPU 的设备链路回归
 

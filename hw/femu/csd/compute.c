@@ -778,14 +778,12 @@ static uint16_t memory_range_set_management(NvmeNamespace *ns, NvmeCmd *cmd, Nvm
     } else if (sel == CEMU_FDM_KV_BIND_SELECTOR) {
         if (rsid == 0 || rsid > MAX_RSID ||
             le32_to_cpu(cmd->cdw10) != (sel | ((uint32_t)rsid << 16)) ||
-            (le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindParams_t) &&
-             le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindSlotsParams_t) &&
-             le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindIoParams_t)) ||
+            le32_to_cpu(cmd->cdw11) != sizeof(FDMKV_BindFragmentParams_t) ||
             le32_to_cpu(cmd->cdw12) > MAX_PIND || cmd->cdw13 || cmd->cdw14 || cmd->cdw15 ||
             cmd->fuse || cmd->psdt || cmd->res1 || cmd->res2 || cmd->mptr) {
             return NVME_INVALID_FIELD;
         }
-        FDMKV_BindIoParams_t wire = {0};
+        FDMKV_BindFragmentParams_t wire = {0};
         uint32_t wire_bytes = le32_to_cpu(cmd->cdw11);
         if (dma_write_prp(n, (uint8_t *)&wire, wire_bytes, prp1, prp2)) {
             return NVME_INVALID_FIELD | NVME_DNR;
@@ -797,7 +795,7 @@ static uint16_t memory_range_set_management(NvmeNamespace *ns, NvmeCmd *cmd, Nvm
         if (program) {
             pthread_mutex_lock(&program->lock);
         }
-        uint16_t status = fdm_kv_bind(ns, mrs, &wire.slots, wire_bytes, program);
+        uint16_t status = fdm_kv_bind(ns, mrs, &wire, wire_bytes, program);
         if (program) {
             pthread_mutex_unlock(&program->lock);
         }
@@ -2440,14 +2438,15 @@ static void *sparf_autonomous_main(void *opaque)
     struct cemu_sparf_workflow_header *input_header = job->args.data_buffer;
     uint64_t vector_bytes = (uint64_t)input_header->batch_size * input_header->num_query_heads *
         input_header->head_dim * (input_header->dtype == CEMU_SPARF_FLOAT16 ? 2 : 4);
-    if (!fdm_attention_io_wait(state->input_io, 0, vector_bytes)) goto finish;
+    if (!fdm_attention_io_wait(state->input_io, 0, vector_bytes,
+                               trace ? &trace->waited_q : NULL)) goto finish;
     if (state->storage_read == fdm_kv_attention_read &&
-        !fdm_kv_attention_wait(state->storage_opaque)) goto finish;
+        !fdm_kv_attention_wait(state->storage_opaque, trace ? &trace->kv : NULL)) goto finish;
     while (state->resume != SPARF_RESUME_DONE) {
         if (parent->ns->ctrl->native_kv && qatomic_read(&parent->ns->ctrl->native_stop)) break;
         /* mean 只在合并 V 的阶段使用，不把它提前串在 Q/Channel-K 前面。 */
         if (state->resume == SPARF_RESUME_VALUE &&
-            !fdm_attention_io_wait(state->input_io, 1, vector_bytes)) {
+            !fdm_attention_io_wait(state->input_io, 1, vector_bytes, NULL)) {
             result = (uint64_t)-1;
             break;
         }
@@ -2546,7 +2545,9 @@ finish:
     parent->status = result == (uint64_t)-1 ? NVME_INTERNAL_DEV_ERROR | NVME_DNR : NVME_SUCCESS;
     if (trace) {
         sparf_trace_stamp(&trace->ready);
-        sparf_auto_log(trace, job->args.data_buffer, parent->ns->ctrl->drive_id,
+        sparf_finish_begin(trace);
+        const struct cemu_sparf_workflow_header *header = job->args.data_buffer;
+        sparf_auto_log(trace, header->layer, header->valid_tokens, parent->ns->ctrl->drive_id,
                         job->program->pind, false, result);
         for (int index = 0; index < 3; ++index) {
             g_array_free(trace->computes[index].spans, TRUE);
@@ -2605,6 +2606,12 @@ static bool sparf_autonomous_start_workers(ComputeNamespace *namespace)
         return false;
     }
 
+    if (g_strcmp0(getenv("CEMU_SPARF_ASYNC_BEGIN"), "1") == 0 && sparf_auto_log_fd() >= 0) {
+        namespace->sparf_begin_queue = g_async_queue_new();
+        qemu_thread_create(&namespace->sparf_begin_thread, "cemu-trace",
+                           sparf_begin_writer, namespace->sparf_begin_queue,
+                           QEMU_THREAD_JOINABLE);
+    }
     namespace->sparf_autonomous_workers = g_new0(SparfAutonomousWorker, workers);
     qemu_sem_init(&namespace->sparf_autonomous_wakeup, 0);
     for (unsigned int index = 0; index < workers; ++index) {
@@ -2648,6 +2655,11 @@ static void compute_native_exit(NvmeNamespace *ns)
             qemu_thread_join(&namespace->sparf_autonomous_workers[index].thread);
         femu_ring_free(namespace->sparf_autonomous_queue);
         qemu_sem_destroy(&namespace->sparf_autonomous_wakeup);
+    }
+    if (namespace->sparf_begin_queue) {
+        g_async_queue_push(namespace->sparf_begin_queue, namespace->sparf_begin_queue);
+        qemu_thread_join(&namespace->sparf_begin_thread);
+        g_async_queue_unref(namespace->sparf_begin_queue);
     }
     qemu_thread_join(namespace->sched_thread);
     for (unsigned int index = 0; index < namespace->params->nr_thread; index++) {
@@ -2747,7 +2759,7 @@ static uint16_t sparf_submit_autonomous(NvmeRequest *request, Program *program, 
         struct cemu_sparf_fdm_binding binding;
         memcpy(&binding, (uint8_t *)header + sizeof(*header), sizeof(binding));
         fdm_attention = g_new0(FDMKV_Attention_t, 1);
-        if (!fdm_kv_attention_open(request->ns->ctrl, &binding, header,
+        if (!fdm_kv_attention_pin(request->ns->ctrl, &binding, header,
                 (header->flags & CEMU_SPARF_WORKFLOW_RAGGED) ?
                 (const void *)((uint8_t *)header + sizeof(*header) + sizeof(binding)) : NULL, fdm_attention)) goto reject;
     } else if (header->flags & CEMU_SPARF_WORKFLOW_NATIVE) {
@@ -2828,8 +2840,8 @@ static uint16_t sparf_submit_autonomous(NvmeRequest *request, Program *program, 
             trace->computes[index].spans = g_array_new(FALSE, FALSE, sizeof(SparfCuSpan));
         }
         sparf_trace_stamp(&trace->admitted);
-        sparf_auto_log(trace, job->args.data_buffer, request->ns->ctrl->drive_id,
-                        program->pind, true, 0);
+        sparf_log_begin(namespace->sparf_begin_queue, trace, header->layer, header->valid_tokens,
+                        request->ns->ctrl->drive_id, program->pind);
     }
     FDM_IO_STAMP(request, exec_admitted);
     while (femu_ring_enqueue(namespace->sparf_autonomous_queue, (void *)&job, 1) != 1) usleep(10);

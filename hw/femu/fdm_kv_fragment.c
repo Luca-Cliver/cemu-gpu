@@ -40,7 +40,9 @@ static bool fragment_size(const FDMKV_Fragment *fragment, uint32_t *wire_bytes)
 {
     if (!fragment || !fragment->batch_count || !fragment->head_count ||
         !fragment->token_count || !fragment->head_dim || !fragment->element_bytes ||
-        fragment->batch_count - 1 > UINT32_MAX - fragment->batch ||
+        (fragment->decode_rows ? (fragment->batch_count > CEMU_FDM_KV_DECODE_MAX_ROWS ||
+                                  fragment->token_count != 1) :
+         fragment->batch_count - 1 > UINT32_MAX - fragment->batch) ||
         fragment->head_count - 1 > UINT32_MAX - fragment->head_first ||
         fragment->token_count > UINT64_MAX - fragment->token_first) {
         return false;
@@ -100,7 +102,8 @@ bool fdm_kv_fragment_encode(const FDMKV_Fragment *fragment, void *header,
     }
     memset(header, 0, CEMU_FDM_KV_FRAGMENT_HEADER_BYTES);
     put_u32(header, 0, CEMU_FDM_KV_FRAGMENT_MAGIC);
-    put_u32(header, 4, CEMU_FDM_KV_FRAGMENT_VERSION);
+    put_u32(header, 4, fragment->decode_rows ? CEMU_FDM_KV_FRAGMENT_ROWS_VERSION :
+                                              CEMU_FDM_KV_FRAGMENT_VERSION);
     put_u32(header, 8, CEMU_FDM_KV_FRAGMENT_HEADER_BYTES);
     put_u32(header, 12, FDM_KV_OP_APPEND);
     put_u64(header, 16, fragment->session_id);
@@ -117,6 +120,9 @@ bool fdm_kv_fragment_encode(const FDMKV_Fragment *fragment, void *header,
     put_u32(header, 84, fragment->batch_count);
     put_u32(header, 88, fragment->head_dim);
     put_u32(header, 92, fragment->element_bytes);
+    if (fragment->decode_rows) {
+        memcpy((uint8_t *)header + 96, fragment->decode_rows, fragment->batch_count * 8);
+    }
     *wire_bytes = bytes;
     return true;
 }
@@ -127,12 +133,17 @@ bool fdm_kv_fragment_decode(const void *header, size_t header_available,
 {
     if (!header || !identity || !geometry || !fragment || header_available < 512 ||
         fdm_kv_wire_u32(header, 0) != CEMU_FDM_KV_FRAGMENT_MAGIC ||
-        fdm_kv_wire_u32(header, 4) != CEMU_FDM_KV_FRAGMENT_VERSION ||
         fdm_kv_wire_u32(header, 8) != CEMU_FDM_KV_FRAGMENT_HEADER_BYTES ||
         fdm_kv_wire_u32(header, 12) != FDM_KV_OP_APPEND) {
         return false;
     }
-    for (size_t offset = 96; offset < 512; offset++) {
+    uint32_t version = fdm_kv_wire_u32(header, 4);
+    uint32_t rows = version == CEMU_FDM_KV_FRAGMENT_ROWS_VERSION ? fdm_kv_wire_u32(header, 84) : 0;
+    if (version != CEMU_FDM_KV_FRAGMENT_VERSION &&
+        (version != CEMU_FDM_KV_FRAGMENT_ROWS_VERSION || !rows || rows > CEMU_FDM_KV_DECODE_MAX_ROWS)) {
+        return false;
+    }
+    for (size_t offset = 96 + rows * 8; offset < 512; offset++) {
         if (((const uint8_t *)header)[offset]) {
             return false;
         }
@@ -152,17 +163,31 @@ bool fdm_kv_fragment_decode(const void *header, size_t header_available,
         .batch_count = fdm_kv_wire_u32(header, 84),
         .head_dim = fdm_kv_wire_u32(header, 88),
         .element_bytes = fdm_kv_wire_u32(header, 92),
+        .decode_rows = rows ? (const uint8_t *)header + 96 : NULL,
     };
     uint32_t expected;
     if (!fragment_size(&decoded, &expected) || expected != wire_bytes ||
         decoded.session_id != identity->session_id || decoded.generation != identity->generation ||
         decoded.head_dim != geometry->head_dim || decoded.element_bytes != geometry->element_bytes ||
-        decoded.batch >= geometry->batches || decoded.batch_count > geometry->batches - decoded.batch ||
+        decoded.batch >= geometry->batches || decoded.batch_count > geometry->batches - (rows ? 0 : decoded.batch) ||
         decoded.layer >= geometry->layers || decoded.head_first >= geometry->heads ||
         decoded.head_count > geometry->heads - decoded.head_first ||
         decoded.token_first >= geometry->max_tokens ||
         decoded.token_count > geometry->max_tokens - decoded.token_first) {
         return false;
+    }
+    for (uint32_t row = 0; row < rows; row++) {
+        uint32_t slot = fdm_kv_wire_u32(decoded.decode_rows, row * 8);
+        uint32_t token = fdm_kv_wire_u32(decoded.decode_rows, row * 8 + 4);
+        if (slot >= geometry->batches || token >= geometry->max_tokens ||
+            (!row && (slot != decoded.batch || token != decoded.token_first))) {
+            return false;
+        }
+        for (uint32_t prev = 0; prev < row; prev++) {
+            if (fdm_kv_wire_u32(decoded.decode_rows, prev * 8) == slot) {
+                return false;
+            }
+        }
     }
     *fragment = decoded;
     return true;
@@ -195,6 +220,7 @@ bool fdm_kv_fragment_next(FDMKV_FragmentCursor *cursor, FDMKV_FragmentRun *run)
     uint64_t vector = (cursor->next - (value ? cursor->kind_bytes : 0)) / cursor->vector_bytes;
     uint32_t token = vector % fragment->token_count;
     uint64_t stream = vector / fragment->token_count;
+    uint32_t row = stream / fragment->head_count;
     uint64_t remaining = (cursor->end - cursor->next) / cursor->vector_bytes;
     uint32_t count = fragment->token_count - token;
     if (remaining < count) {
@@ -202,10 +228,12 @@ bool fdm_kv_fragment_next(FDMKV_FragmentCursor *cursor, FDMKV_FragmentRun *run)
     }
     *run = (FDMKV_FragmentRun){
         .kind = value ? FDM_KV_TOKEN_V : FDM_KV_TOKEN_K,
-        .batch = fragment->batch + stream / fragment->head_count,
+        .batch = fragment->decode_rows ? fdm_kv_wire_u32(fragment->decode_rows, row * 8) :
+                                        fragment->batch + row,
         .layer = fragment->layer,
         .head = fragment->head_first + stream % fragment->head_count,
-        .token_first = fragment->token_first + token,
+        .token_first = fragment->decode_rows ? fdm_kv_wire_u32(fragment->decode_rows, row * 8 + 4) :
+                                              fragment->token_first + token,
         .token_count = count,
         .payload_offset = cursor->next,
         .payload_length = (uint64_t)count * cursor->vector_bytes,

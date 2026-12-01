@@ -893,6 +893,7 @@ static Property femu_props[] = {
     DEFINE_PROP_STRING("nvm_backend_file", FemuCtrl, nvm_backend_file),
     DEFINE_PROP_UINT64("native_kv_buffer_budget", FemuCtrl, native_kv_buffer_budget, 64 * MiB),
     DEFINE_PROP_UINT32("native_kv_page_limit", FemuCtrl, native_kv_page_limit, 65536),
+    DEFINE_PROP_BOOL("fdm_fragment_copy_only", FemuCtrl, fdm_fragment_copy_only, false),
     DEFINE_PROP_STRING("native_kv_placement", FemuCtrl, native_kv_placement),
     DEFINE_PROP_STRING("ftl_mode", FemuCtrl, ftl_mode),
     DEFINE_PROP_END_OF_LIST(),

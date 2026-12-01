@@ -171,6 +171,76 @@ class BackendContractTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "request identity"):
             self.impl.forward(self.layer, q, k, v, None, None, output)
 
+    def test_layer_decode_groups_reordered_unequal_prefixes(self):
+        session = self.r.session
+        session.decode_append = "layer"
+        session.store.decode_row_capacity = 52
+        self.forward(session.plan(["a", "b"], [0, 0], [2, 3], [2, 3]))
+        self.assertEqual(len(self.appends), 2)
+        session.store.append_batch = Mock()
+        query, keys, values, output = self.forward(session.plan(["b", "a"], [3, 2], [3, 2], [1, 1]))
+        call, = session.store.append_batch.call_args_list
+        self.assertEqual(call.kwargs["decode_rows"], [(1, 3), (0, 2)])
+        for packed, source in zip(call.args[2:], (keys, values)):
+            np.testing.assert_array_equal(packed.reshape(source.shape), source.numpy())
+        torch.testing.assert_close(output, query * .25 + torch.tensor([4, 3])[:, None, None].half())
+        self.assertEqual(self.submissions, [[(1, 4, 1), (0, 3, 1)]])
+
+    def test_layer_submits_before_any_prefill_sum(self):
+        session = self.r.session
+        session.profiler = PhaseProfiler(stack=True)
+        session.profiler.interval_path = "memory"
+        session.profiler._interval_limit = 1000
+        work = session.plan(["a", "b"], [0, 0], [2, 3], [2, 3])
+        _, _, values, _ = self.forward(work)
+        spans = session.profiler._intervals
+        writes = [row for row in spans if row["name"] == "prefill.append_wall"]
+        sums = [row for row in spans if row["name"] == "prefill.value_sum_wall"]
+        window, = [row for row in spans if row["name"] == "prefill.layer_append_span_wall"]
+        self.assertEqual((len(writes), len(sums)), (2, 2))
+        self.assertLessEqual(writes[-1]["end_ns"], window["end_ns"])
+        self.assertLessEqual(window["end_ns"], sums[0]["start_ns"])
+        for item in work:
+            expected = values[item.offset:item.offset + item.count].numpy().sum(0, dtype=np.float64)
+            np.testing.assert_array_equal(session._sums[item.slot, 0], expected)
+
+    def test_partial_prefill_submission_does_not_publish_sums(self):
+        session = self.r.session
+        session.store.append_batch = Mock(side_effect=[None, OSError("second APPEND failed")])
+        with self.assertRaisesRegex(OSError, "second APPEND"):
+            self.forward(session.plan(["a", "b"], [0, 0], [2, 3], [2, 3]))
+        self.assertFalse(session._counts)
+        self.assertFalse(session._sums)
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            session.check_ready()
+
+    def test_gpu_prefill_packet_order_sum_and_decode_fallback(self):
+        self.r.session.pack_mode = "gpu_prefill"
+        store = self.r.session.store
+        store.client_queue_depth = 64
+        writes = []
+        store.append_batch = lambda *args, **kwargs: writes.append(kwargs.get("prepared"))
+
+        def reserve(tokens, heads, row_bytes):
+            payload = np.empty(2 * tokens * heads * row_bytes, dtype=np.uint8)
+            return SimpleNamespace(payload_view=lambda: payload)
+
+        pool = SimpleNamespace(reserve=reserve)
+        module = SimpleNamespace(KvPacketPool=SimpleNamespace(pinned=Mock(return_value=pool)))
+        work = self.r.session.plan(["a", "b"], [0, 0], [2, 3], [2, 3])
+        with patch.dict(sys.modules, {"_cemu_client": module}):
+            _, keys, values, _ = self.forward(work)
+        module.KvPacketPool.pinned.assert_called_once_with(66)
+        self.assertIsNone(self.r.staging.keys)
+        for item, packet in zip(work, writes, strict=True):
+            section = slice(item.offset, item.offset + item.count)
+            expected = np.stack([src[section].numpy().transpose(1, 0, 2) for src in (keys, values)])
+            self.assertEqual(packet.payload_view().tobytes(), expected.tobytes())
+            np.testing.assert_array_equal(self.r.session._sums[item.slot, 0], expected[1].sum(1, dtype=np.float64))
+        self.forward(self.r.session.plan(["b", "a"], [3, 2], [3, 2], [1, 1]))
+        self.assertEqual(writes[2:], [None, None])
+        self.assertEqual(len(self.r.staging.keys), 2)
+
     def test_mixed_one_token_prefill_and_decode(self):
         self.forward(self.r.session.plan(["a"], [0], [2], [2]))
         work = self.r.session.plan(["b", "a"], [0, 2], [1, 2], [1, 1])

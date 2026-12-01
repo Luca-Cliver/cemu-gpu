@@ -1,6 +1,7 @@
 #include "qemu/osdep.h"
 #include "qemu/units.h"
 #include "fdm_kv_attention.h"
+#include "csd/sparf_autonomous_trace.h"
 #include "csd/memory.h"
 #include "bbssd/bb.h"
 #include "backend/backend.h"
@@ -32,8 +33,7 @@ static bool attention_ready(const FDMKV_Attention_t *attention)
         uint32_t valid_tokens = attention->rows ? attention->rows[b].valid_tokens : attention->header.valid_tokens;
         for (uint32_t head = 0; head < attention->header.num_kv_heads; head++) {
             FDMKV_HeadState_t *state = &buffer->head_states[head_index(buffer, batch, attention->header.layer, head)];
-            if (state->accepted < valid_tokens || state->readers == UINT32_MAX ||
-                (!attention->binding->fragment_progress && state->accepted != valid_tokens)) {
+            if (state->accepted < valid_tokens || state->readers == UINT32_MAX) {
                 return false;
             }
         }
@@ -51,11 +51,12 @@ static void attention_acquire(FDMKV_Attention_t *attention)
         }
     }
     attention->ready = true;
+    if (attention->trace_prefix) attention->prefix_ready_ns = clock_ns();
 }
 
 bool fdm_kv_attention_publish_locked(FDMKV_Binding_t *binding)
 {
-    if (binding->buffer->failed || binding->aggregate_stop) {
+    if (fdm_kv_buffer_failed(binding->buffer) || binding->aggregate_stop) {
         return false;
     }
     bool published = false;
@@ -74,26 +75,63 @@ bool fdm_kv_attention_publish_locked(FDMKV_Binding_t *binding)
     return published;
 }
 
-bool fdm_kv_attention_wait(FDMKV_Attention_t *attention)
+bool fdm_kv_attention_wait(FDMKV_Attention_t *attention, FdmKvWaitTrace *trace)
 {
     FDMKV_Binding_t *binding = attention->binding;
+    FDMKV_Buffer_t *buffer = binding->buffer;
     int64_t deadline = g_get_monotonic_time() + 30000000;
-    g_mutex_lock(attention_lock(binding));
-    while (!attention->ready && !binding->buffer->failed && !binding->aggregate_stop &&
-           !qatomic_read(&binding->nvm_ns->ctrl->native_stop)) {
-        if (binding->ingress || binding->fragment_progress) {
-            /* 上游 DMA/提交失败也必须结束等待，不能让永不到达的包挂死 EXEC/reset。 */
-            if (!g_cond_wait_until(&binding->aggregate_wake, attention_lock(binding), deadline)) {
-                binding->buffer->failed = 1;
-                backend_cuda_mark_host_dirty(binding->fdm_ns->backend, binding->buffer, binding->buffer->meta_bytes);
-                g_cond_broadcast(&binding->aggregate_wake);
-                break;
-            }
+    int64_t start = 0;
+    GMutex *lock = attention_lock(binding);
+    if (trace) {
+        FdmKvLockSnapshot before = fdm_kv_lock_snapshot(&binding->lock_trace);
+        if (!g_mutex_trylock(lock)) {
+            g_mutex_lock(lock);
+            FdmKvLockSnapshot after = fdm_kv_lock_snapshot(&binding->lock_trace);
+            trace->aggregate_ns = after.aggregate - before.aggregate;
+            trace->writeback_ns = after.writeback - before.writeback;
+            trace->lock_ns = after.now - before.now;
         } else {
-            g_cond_wait(&binding->aggregate_wake, attention_lock(binding));
+            trace->lock_ns = clock_ns() - before.now;
+        }
+    } else {
+        g_mutex_lock(lock);
+    }
+    if (fdm_kv_buffer_failed(buffer) || binding->aggregate_stop ||
+        qatomic_read(&binding->nvm_ns->ctrl->native_stop) ||
+        (buffer->draining && !buffer->sealed) || buffer->leases == UINT32_MAX) {
+        g_mutex_unlock(attention_lock(binding));
+        return false;
+    }
+    /* Q 已就绪。检查前缀与登记等待在同一临界区，避免错过聚合完成通知。 */
+    g_assert(!attention->leased);
+    buffer->leases++;
+    attention->leased = true;
+    if (attention_ready(attention)) {
+        attention_acquire(attention);
+    } else {
+        attention->trace_prefix = trace != NULL;
+        binding->waiting_attention = g_list_prepend(binding->waiting_attention, attention);
+    }
+    backend_cuda_mark_host_dirty(binding->fdm_ns->backend, buffer, buffer->meta_bytes);
+    while (!attention->ready && !fdm_kv_buffer_failed(binding->buffer) && !binding->aggregate_stop &&
+           !qatomic_read(&binding->nvm_ns->ctrl->native_stop)) {
+        /* 上游 DMA/提交失败也必须结束等待，不能让永不到达的包挂死 EXEC/reset。 */
+        if (trace && !trace->waited_prefix) {
+            start = clock_ns();
+            trace->waited_prefix = true;
+        }
+        if (!g_cond_wait_until(&binding->aggregate_wake, attention_lock(binding), deadline)) {
+            qatomic_set(&binding->buffer->failed, 1);
+            backend_cuda_mark_host_dirty(binding->fdm_ns->backend, binding->buffer, binding->buffer->meta_bytes);
+            g_cond_broadcast(&binding->aggregate_wake);
+            break;
         }
     }
-    bool ready = attention->ready && !binding->buffer->failed && !binding->aggregate_stop &&
+    if (trace && trace->waited_prefix) {
+        trace->wait_ns = clock_ns() - start;
+        if (attention->ready) trace->prefix_ns = attention->prefix_ready_ns - start;
+    }
+    bool ready = attention->ready && !fdm_kv_buffer_failed(binding->buffer) && !binding->aggregate_stop &&
                  !qatomic_read(&binding->nvm_ns->ctrl->native_stop);
     g_mutex_unlock(attention_lock(binding));
     return ready;
@@ -127,81 +165,7 @@ static uint32_t staged_page(const FDMKV_Buffer_t *buffer, uint64_t key)
     return 0;
 }
 
-static bool packet_covers_head(const FDMKV_AppendHeader_t *packet, uint32_t batch,
-                               uint32_t layer, uint32_t head)
-{
-    uint32_t batches = packet->version == CEMU_FDM_KV_LAYER_PACKET_VERSION ? packet->batch_count : 1;
-    return packet->operation == FDM_KV_OP_APPEND && packet->layer == layer &&
-        batch >= packet->batch && batch - packet->batch < batches &&
-        head >= packet->head_first && head - packet->head_first < packet->head_count;
-}
-
-static bool queued_snapshot_valid(const FDMKV_Buffer_t *buffer,
-                                  const struct cemu_sparf_workflow_header *header,
-                                  const struct cemu_sparf_batch_row *rows, uint32_t batch_first)
-{
-    uint64_t horizon = 0;
-    for (uint32_t batch_row = 0; batch_row < header->batch_size; batch_row++) {
-        uint32_t batch = rows ? rows[batch_row].slot : batch_first + batch_row;
-        uint64_t target = rows ? rows[batch_row].valid_tokens : header->valid_tokens;
-        for (uint32_t head = 0; head < header->num_kv_heads; head++) {
-            uint64_t index = head_index(buffer, batch, header->layer, head);
-            if (buffer->head_states[index].accepted == target) {
-                continue;
-            }
-            uint64_t boundary = 0;
-            for (uint32_t slot_index = 0; slot_index < buffer->input_slots; slot_index++) {
-                const FDMKV_InputSlot_t *slot = &buffer->slots[slot_index];
-                const FDMKV_AppendHeader_t *packet = &slot->receive->header;
-                if ((slot->state == FDM_KV_SLOT_READY || slot->state == FDM_KV_SLOT_CONSUMING) &&
-                    packet_covers_head(packet, batch, header->layer, head) &&
-                    packet->token_first + packet->token_count == target) {
-                    boundary = packet->request_id;
-                }
-            }
-            if (!boundary || buffer->received_heads[index] < target) {
-                return false;
-            }
-            horizon = MAX(horizon, boundary);
-        }
-    }
-    for (uint32_t slot_index = 0; slot_index < buffer->input_slots; slot_index++) {
-        const FDMKV_InputSlot_t *slot = &buffer->slots[slot_index];
-        const FDMKV_AppendHeader_t *packet = &slot->receive->header;
-        if ((slot->state != FDM_KV_SLOT_READY && slot->state != FDM_KV_SLOT_CONSUMING) ||
-            packet->request_id > horizon) {
-            continue;
-        }
-        for (uint32_t batch_row = 0; batch_row < header->batch_size; batch_row++) {
-            uint32_t batch = rows ? rows[batch_row].slot : batch_first + batch_row;
-            uint64_t target = rows ? rows[batch_row].valid_tokens : header->valid_tokens;
-            for (uint32_t head = 0; head < header->num_kv_heads; head++) {
-                if (packet_covers_head(packet, batch, header->layer, head) &&
-                    packet->token_first + packet->token_count > target) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
-}
-
-static bool drain_pending(const FDMKV_Binding_t *binding)
-{
-    if (!binding->slot_tasks) {
-        return binding->pending_write && binding->buffer->receive->header.operation == FDM_KV_OP_DRAIN;
-    }
-    for (uint32_t index = 0; index < binding->buffer->input_slots; index++) {
-        const FDMKV_InputSlot_t *slot = &binding->buffer->slots[index];
-        if (slot->state != FDM_KV_SLOT_EMPTY && slot->receive->header_valid &&
-            slot->receive->header.operation == FDM_KV_OP_DRAIN) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool fdm_kv_attention_open(FemuCtrl *ctrl,
+bool fdm_kv_attention_pin(FemuCtrl *ctrl,
     const struct cemu_sparf_fdm_binding *wire,
     const struct cemu_sparf_workflow_header *header,
     const struct cemu_sparf_batch_row *rows, FDMKV_Attention_t *attention)
@@ -228,10 +192,10 @@ bool fdm_kv_attention_open(FemuCtrl *ctrl,
         geometry->element_bytes, geometry->page_bytes };
     bool valid = false;
     GHashTable *slots = rows ? g_hash_table_new(g_direct_hash, g_direct_equal) : NULL;
-    g_mutex_lock(attention_lock(binding));
-    if (buffer->failed || qatomic_read(&ctrl->native_stop) ||
-        (buffer->draining && !buffer->sealed) || buffer->leases == UINT32_MAX ||
-        drain_pending(binding) ||
+    /* native_lock 串行化 poller、绑定删除和 DRAIN 提交。这里只读不可变的布局，
+     * 固定 binding 生命周期；不要在派发前竞争聚合线程的元数据锁。 */
+    if (fdm_kv_buffer_failed(buffer) || qatomic_read(&ctrl->native_stop) ||
+        qatomic_read(&binding->fragment_drain_request) ||
         wire->session_id != buffer->identity.session_id ||
         wire->generation != buffer->identity.generation ||
         !header->batch_size || header->batch_size > geometry->batches ||
@@ -246,51 +210,20 @@ bool fdm_kv_attention_open(FemuCtrl *ctrl,
     }
     for (uint32_t b = 0; b < header->batch_size; b++) {
         uint32_t batch = rows ? rows[b].slot : wire->batch_first + b;
-        uint32_t valid_tokens = rows ? rows[b].valid_tokens : header->valid_tokens;
         if (batch >= geometry->batches) goto done;
         if (slots && !g_hash_table_add(slots, GUINT_TO_POINTER(batch))) goto done;
-        for (uint32_t head = 0; head < geometry->heads; head++) {
-            FDMKV_HeadState_t *state = &buffer->head_states[head_index(buffer, batch, header->layer, head)];
-            if ((!binding->fragment_progress && state->accepted > valid_tokens) ||
-                state->readers == UINT32_MAX) {
-                goto done;
-            }
-            if (!binding->slot_tasks && state->accepted < valid_tokens) {
-                const FDMKV_AppendHeader_t *packet = &buffer->receive->header;
-                uint32_t batches = packet->version == CEMU_FDM_KV_LAYER_PACKET_VERSION ? packet->batch_count : 1;
-                if (!binding->aggregate_active || !buffer->receive->header_valid ||
-                    packet->operation != FDM_KV_OP_APPEND || packet->layer != header->layer ||
-                    batch < packet->batch || batch - packet->batch >= batches ||
-                    head < packet->head_first || head - packet->head_first >= packet->head_count ||
-                    state->accepted < packet->token_first ||
-                    packet->token_first + packet->token_count != valid_tokens) {
-                    goto done;
-                }
-            }
-        }
     }
-    /* 异步 EXEC 可以先于 KV DMA 到达，依赖按流的 accepted 发布。 */
-    if (binding->slot_tasks && !binding->ingress && !binding->fragment_progress &&
-        !queued_snapshot_valid(buffer, header, rows, wire->batch_first)) {
-        goto done;
-    }
-    if (rows) attention->rows = g_memdup2(rows, header->batch_size * sizeof(*rows));
-    buffer->leases++;
+    /* rows 属于本次 EXEC 的描述缓冲，直到 worker 完成后才释放。 */
+    attention->rows = rows;
+    qatomic_inc(&binding->attention_jobs);
     attention->binding = binding;
     attention->ready = false;
     attention->batch_first = wire->batch_first;
     attention->identity = (CemuKvIdentity){ ctrl->drive_id, wire->nvm_nsid,
                                             wire->session_id, wire->generation };
     attention->header = *header;
-    if (attention_ready(attention)) {
-        attention_acquire(attention);
-    } else {
-        binding->waiting_attention = g_list_prepend(binding->waiting_attention, attention);
-    }
-    backend_cuda_mark_host_dirty(binding->fdm_ns->backend, buffer, buffer->meta_bytes);
     valid = true;
 done:
-    g_mutex_unlock(attention_lock(binding));
     if (slots) g_hash_table_destroy(slots);
     return valid;
 }
@@ -391,7 +324,7 @@ bool fdm_kv_attention_read(void *opaque,
         goto done;
     }
     g_mutex_lock(attention_lock(binding));
-    if (!attention->ready || buffer->failed || qatomic_read(&binding->nvm_ns->ctrl->native_stop)) {
+    if (!attention->ready || fdm_kv_buffer_failed(buffer) || qatomic_read(&binding->nvm_ns->ctrl->native_stop)) {
         result->status = CEMU_KV_IO_FAILED;
         g_mutex_unlock(attention_lock(binding));
         goto done;
@@ -420,6 +353,36 @@ bool fdm_kv_attention_read(void *opaque,
                 uint32_t copied = tokens * (kind == FDM_KV_CHANNEL_K ? element : row);
                 uint64_t key = page_key(attention, &coordinate, &location);
                 uint32_t staged = staged_page(buffer, key);
+                if (binding->deferred_fragment_fn && kind == FDM_KV_CHANNEL_K && staged &&
+                    buffer->staged[staged].ready == FDM_KV_PAGE_FILLING) {
+                    /* 已发布的整组走原路径。部分组按源页判断；复制期间持锁，
+                     * 后台即使正在锁外转置，也不会回收源页或发布半段结果。 */
+                    CemuKvCoordinate source = coordinate;
+                    source.kind = FDM_KV_TOKEN_K;
+                    CemuKvLocation token_location;
+                    bool valid = cemu_kv_resolve(&attention->layout, &attention->identity,
+                                                 &source, &token_location);
+                    g_assert(valid);
+                    uint32_t token_page = staged_page(buffer, page_key(attention, &source, &token_location));
+                    uint32_t span = buffer->layout.token_group_tokens;
+                    tokens = MIN(tokens, span - source.token % span);
+                    copied = tokens * element;
+                    if (token_page && buffer->staged[token_page].coordinate.transpose_link) {
+                        const uint8_t *input = fdm_kv_page_data(buffer, token_page) + token_location.byte_offset;
+                        for (uint32_t token = 0; token < tokens; token++) {
+                            memcpy((uint8_t *)output + cursor + token * element, input + token * row, element);
+                        }
+                        binding->channel_fallback_bytes += copied;
+                        result->tail_bytes += copied;
+                        if (observation) {
+                            observation->tail_copies++;
+                        }
+                        cursor += copied;
+                        coordinate.token += tokens;
+                        remaining -= tokens;
+                        continue;
+                    }
+                }
                 if (staged) {
                     memcpy((uint8_t *)output + cursor,
                         fdm_kv_page_data(buffer, staged) + location.byte_offset, copied);
@@ -502,6 +465,11 @@ void fdm_kv_attention_close(void *opaque)
         return;
     }
     FDMKV_Binding_t *binding = attention->binding;
+    if (!attention->leased) {
+        attention->binding = NULL;
+        qatomic_dec(&binding->attention_jobs);
+        return;
+    }
     FDMKV_Buffer_t *buffer = binding->buffer;
     g_mutex_lock(attention_lock(binding));
     if (attention->ready) {
@@ -519,9 +487,10 @@ void fdm_kv_attention_close(void *opaque)
     g_assert(buffer->leases);
     buffer->leases--;
     backend_cuda_mark_host_dirty(binding->fdm_ns->backend, buffer, buffer->meta_bytes);
-    g_clear_pointer(&attention->rows, g_free);
     attention->binding = NULL;
+    attention->leased = false;
     attention->ready = false;
     fdm_kv_async_notify_locked(binding);
     g_mutex_unlock(attention_lock(binding));
+    qatomic_dec(&binding->attention_jobs);
 }

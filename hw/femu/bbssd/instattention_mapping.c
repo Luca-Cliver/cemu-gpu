@@ -203,6 +203,24 @@ void cemu_kv_map_destroy(CemuKvMap *map)
     }
 }
 
+CemuKvStatus cemu_kv_map_release_experiment(CemuKvMap **current, const CemuKvIdentity *owner)
+{
+    CemuKvMap *map = *current, *fresh;
+    size_t index;
+    if (!map || !owner || map->stats.tasks > 1 ||
+        (map->stats.tasks && find_task(map, owner, &index) != CEMU_KV_OK) ||
+        map->stats.failed_pages || map->stats.reserved_pages != map->stats.written_pages) {
+        return CEMU_KV_INVALID;
+    }
+    /* 新索引按需分配；不扫描 NAND 镜像。分配失败保留旧映射。 */
+    CemuKvStatus status = cemu_kv_map_create(&map->config, &fresh);
+    if (status == CEMU_KV_OK) {
+        *current = fresh;
+        cemu_kv_map_destroy(map);
+    }
+    return status;
+}
+
 CemuKvStatus cemu_kv_map_register(CemuKvMap *map,
                                 const CemuKvIdentity *identity,
                                 const CemuKvGeometry *geometry)

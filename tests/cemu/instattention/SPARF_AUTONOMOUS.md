@@ -27,6 +27,17 @@ Guest CemuSparfDevice(autonomous=True)
 ```
 
 实现复用 `sparf_workflow.h` 的原有计算代码，在读取和计算边界保存/恢复状态，没有另写一份 SparF。
+FDM fragment 路径中，poller 校验并固定 KV binding 后即派发，不在聚合元数据锁上等。
+worker 先等本代 Q，再获取元数据锁，按行和 KV head 检查连续前缀；若不足，在同一锁下登记并等待发布。
+complete trace 的 `kv_lock_virtual_ns` 是首次获取锁的时间（含无竞争开销），
+`kv_wait_virtual_ns` 是显式等待前缀的时间（含唤醒后重新拿锁），不是整个 EXEC 耗时。
+这不改变 Guest 的完成语义：即使由 io_uring 提交 EXEC，调用方也等父命令完成，而不是 job 入队就返回。
+
+开启自治 timeline 时，首次拿锁窗口再按设备虚拟时间拆成三部分：
+`kv_lock_aggregate_ns`（处理 APPEND 的持锁区间，包括发布）、`kv_lock_writeback_ns`
+（写回准备、完成回调或 DRAIN 处理持锁，不含解锁后的 FTL 调用和睡眠），其余为其他持锁、调度和测量开销。
+报告的归因 KV 时间 = 聚合持锁重叠 + `kv_prefix_to_ready_ns`（显式等待到前缀发布，不含发布后醒来重新拿锁）。
+任一聚合正时长或显式前缀等待按 EXEC 去重计一次。旧字段保持原义；不把其他请求的聚合自动解释成当前 token 的依赖。
 scratch 数组和读取 ring 在一次请求内复用，不在每次恢复时重新分配。
 控制线程按 namespace 延迟创建并复用，不为每层 Attention 反复创建线程。
 一个请求同一时刻最多持有一个 Flash 读取请求，因此此版本使用请求私有 completion ring，不假设不同请求按全局顺序返回。
@@ -156,3 +167,13 @@ python3 /home/lihan/cemu/CEMU/tests/cemu/instattention/experiments/analyze_sparf
 OPT 入口现已提供可选 `SPARF_AUTONOMOUS=1`，并能组合设备写回；默认后端不变。
 应用共享 slot 池通过单提交 worker 遵守上述单在途父请求限制，不代表已实现设备多请求流水。
 先验证联合小测试，再运行小规模 OPT；命令与限制见 `SPARF_DEVICE_WRITEBACK.md` 的“OPT 应用接入”。
+### EXEC 派发 trace 对照
+
+Host 启动 QEMU 时可设置 `CEMU_SPARF_ASYNC_BEGIN=1`；默认 `0`。仅在开启
+`CEMU_SPARF_AUTONOMOUS_TIMELINE` 时有效。两组均在准入现场记录 `admitted`，
+保留相同的 JSONL 格式；开启后 poller 将 begin 交给专用日志线程，不再等格式化、
+日志锁和文件写入才派发 EXEC。每个在途 EXEC 至多保留一条待写 begin。
+worker 仍在原处记录 `ready`，并在发布 CQ 前确认本请求的 begin 已写完，再写
+complete。日志慢仍可能拖慢完成路径；这不是关闭 trace 或异步化所有日志。
+比较时固定 Guest 负载与 trace 级别，观察 `sq_seen → exec_admitted`、
+`exec_admitted → exec_started`、`exec_ready → cq_end` 及净 Decode。

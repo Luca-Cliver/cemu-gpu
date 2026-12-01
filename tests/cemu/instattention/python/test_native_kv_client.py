@@ -7,11 +7,30 @@ from unittest.mock import Mock, patch
 from native_kv_client import (
     BUFFER_APPEND, BUFFER_DRAIN, INFO, LinuxTransport, PAGE_BYTES,
     BUFFER_APPEND_BATCH, APPEND_MAX_BYTES,
-    require_fresh_namespace, retry_buffer, run_buffer_contract, run_contract,
+    RELEASE_EXPERIMENT, release_experiment, require_fresh_namespace, retry_buffer, run_buffer_contract, run_contract,
 )
 
 
 class NativeKVTransportTest(unittest.TestCase):
+    def test_release_checks_identity_capability_and_rechecks_freshness(self):
+        data = bytearray(PAGE_BYTES)
+        struct.pack_into("<5I", data, 0, 0x31564B4E, 1, 0, 1, PAGE_BYTES)
+        stats = dict(sealed=1, failed=0, staged_pages=0, pending_ready_ns=0, inflight_blocks=0,
+                     session_id=(13 << 32) + 17, generation=(4 << 32) + 2)
+        transport = Mock(return_value=(0, 0, data))
+        with self.assertRaisesRegex(RuntimeError, "updated Host QEMU"):
+            release_experiment(transport, stats)
+        self.assertEqual(transport.call_count, 1)
+        struct.pack_into("<Q", data, 128, 1)
+        transport.reset_mock()
+        release_experiment(transport, stats)
+        self.assertEqual([call.args[0] for call in transport.call_args_list], [INFO, RELEASE_EXPERIMENT, INFO])
+        self.assertEqual(transport.call_args_list[1].args[1], (1, 17, 13, 2, 4, 0))
+        transport.reset_mock()
+        with self.assertRaisesRegex(ValueError, "terminal drain"):
+            release_experiment(transport, dict(stats, inflight_blocks=1))
+        transport.assert_not_called()
+
     def test_fresh_namespace_check_only_issues_info(self):
         data = bytearray(PAGE_BYTES)
         struct.pack_into("<5I", data, 0, 0x31564B4E, 1, 0, 1, PAGE_BYTES)

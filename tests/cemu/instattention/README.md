@@ -14,6 +14,93 @@ vLLM / Llama-3.1-8B 的接入设计见
 物理硬件阶段、作者 NVMeVirt 模拟的已知边界、当前 CEMU 实现的逐项对应见
 [物理阶段对应表](PHYSICAL_STAGE_MAPPING.md)。
 
+## 单层 GPU KV 到前台聚合微测（同步）
+
+在空闲、带 GPU 的 CEMU Guest 以 root 执行（沿用完整实验的内核、算子、Host
+FDM I/O 和 slot trace、可 release 的 native namespace，不需要模型文件）：
+
+```bash
+bash /root/CEMU/femu-scripts/kv-delivery-guest-test.sh --batch 32 --prompt 512 --steps 16
+```
+
+使用 OPT-13B 单层几何：40 个 KV head、维度 128、FP16。预先在 GPU 上生成并同步
+有 stride 的合成 K/V，复用输入、预热 pinned 缓冲。每包从准备整序开始计时；
+Prefill 逐序列复用正式 GPU packer（默认 32 包，每包 10 MiB），Decode 每步将整层
+打成一个带行坐标的包（默认 16 包，每包 640 KiB）。微测刻意让 Decode 也在 GPU
+合并两个平面，D2H 直接写最终 pinned payload；不是声称正式 vLLM Decode 已改用这个打包器。
+CPU 填头、同步 pwrite、Guest 内核、设备 DMA、聚合均走实际路径。不运行 QKV 投影、
+Attention EXEC、value_sum 或采样；不在每包后等 consumed，不人为串行化接收和聚合。
+单层不复现全模型内存压力；最后 drain 用于校验并回收 namespace，不计入样本。
+
+输出目录包含 `summary.txt`、`summary.json`、`per-packet.csv`、Guest/设备原始 trace。
+CUDA stream 分列 GPU 整序、D2H；Guest HPET 测整序开始至 D2H 确认、真实 pwrite；
+设备虚拟钟测每片 DMA、前台算子执行。两端不直接减绝对时间；假设两钟在短窗口等速，
+用同步 syscall 包含设备接收的因果关系估算至最后一片 received / consumed 的上下界。
+累计包延迟会重叠，不是端到端墙钟；consumed 不要求后台 channel K 转置或 NAND 写回完成。
+看每步聚合成本用 CSV 的 `decode_front_device_ns`，可区分 token 512 与后续普通追加。
+
+**Decode 搬运对照（可选）**：Host 执行 `make -C CEMU/tests/cemu/kernel kv-copy-bench`。
+在已经开启 `CEMU_FDM_DEFER_CHANNEL_K=1` 和上述 trace 的同一 Guest 执行：
+
+```bash
+bash /root/CEMU/femu-scripts/kv-delivery-guest-test.sh --copy-sweep --batch 32 --prompt 512 --steps 16
+```
+
+顺序跑原版（0）、分阶段单线程、2 线程、4 线程，均走真实输入路径，每轮独立建 session、
+drain 并 release。Prefill 和后台 channel 转置不变；只有带行坐标的 Decode APPEND 使用实验
+实现。聚合线程在锁内准备并固定目的页，按行划分两平面的向量复制（线程数包含聚合线程
+自己），汇合后才按原顺序更新位图、满页队列与前缀。三个新库只在微测显式选择时加载。
+不改 Guest 内核、NVMe 命令或设备 trace ABI；每轮退出常驻服务后才把缓存在内存的计时写盘。
+首轮目录下的 `copy-sweep.txt` 给出按 Decode 应用包归一的均值；每轮 `per-packet.csv`
+按 token 列出，`decode-copy.csv` 是实验库逐片的 Host 时间。准备包含游标、预留、查页及
+构建复制计划；复制含唤醒和汇合；发布包含位图、满页和前缀；通用片头校验不在这三项内。
+先比 0/1 检查分阶段自身的开销，再比 1/2/4 检查并行收益；不能把 Host 分项从设备虚拟时间
+直接扣除。整层包被拆成多片时会逐片分工、逐片汇合，解释结果时一起看命令数。
+
+**40 层访问顺序对照**：在支持 OPT-13B B32/P512 的 GPU Guest，沿用 deferred channel K、
+相同的正式串行聚合算子，不执行 SPARF。先确认 Host 上 NVM 镜像所在盘有写回空间。
+
+```bash
+bash /root/CEMU/femu-scripts/kv-delivery-guest-test.sh --order-sweep --batch 32 --prompt 512 --steps 16
+```
+
+两轮均先按层、按序列发相同的 1280 个 Prefill 包。Decode 各发 640 个 640 KiB 包，
+坐标、源数据、页池容量都不变；第一轮先写完一层的 16 步，第二轮每步轮过 40 层。
+脚本在两轮之间 drain 并 release，临时将块队列超时至少设为 180 秒，退出时恢复。
+首轮的 `order-sweep.txt` 比较每应用包 pwrite、DMA、前台聚合均值及实际设备片段数；
+未采集带层号的算子定位 trace 时，多层逐包 CSV 不填前台时间，不影响整阶段均值。
+差异说明对访问顺序敏感，不能单独证明是 CPU 缓存未命中。
+
+**Decode 发包间隔对照**：用刚完成的、同几何的 `step-major` 输出目录作基线，只跑一轮：
+
+```bash
+bash /root/CEMU/femu-scripts/kv-delivery-guest-test.sh --gap-test /root/cemu-logs/kv-delivery.L4Z2Fo --decode-gap-ms 10 --batch 32 --prompt 512 --steps 16
+```
+
+两轮都不执行 SPARF。只在前一 Decode APPEND 返回后、下一包开始整序前 sleep；
+不延迟 Prefill、首个 Decode 或 DRAIN。新目录的 `gap-comparison.txt` 用原始 Guest trace
+核对实际 syscall 空档，分列 pwrite、设备准入（queued→granted）、DMA、received→consumed
+和前台聚合，不把人为停顿算进 pwrite。降低发送速率是为了检验背压，而非优化吞吐。
+
+**40 层前台聚合分项**：Host 构建 `make -C CEMU/tests/cemu/kernel kv-copy-bench` 后，在相同 Guest 运行
+`bash /root/CEMU/femu-scripts/kv-delivery-guest-test.sh --stage-test --batch 32 --prompt 512 --steps 16`。
+只跑一轮 step-major、无额外间隔、单线程分阶段实验算子，不运行 SPARF。按 (layer, token)
+归并片段并校验向量总数。`summary.txt` / `summary.json` 按 token 页内位置区分开页
+（512）、页内追加（513–526）、满页（527），输出每包准备、复制、发布及占三项合计的比例。
+这三项属于实验库的 Host 单调钟，不是对正式库逐指令计时；同时比较两轮前台总耗时再作归因。
+
+空槽对照在同一命令末尾加 `--decode-gap-ms 10`，以报告的“两槽已空”样本数而不是设定间隔判定。
+带行表的 deferred Decode 在正式库和分项库均按当前片段覆盖的行复用坐标与 domain，
+仍逐 head 检查读者、窗口、重复向量及目标页。前台遇到未下放页时按 head/布局记住阻挡，
+该布局有写回完成即失效，不能把“前缀已追平”当作阻挡。此优化要求 QEMU 和算子使用相同的
+fragment progress v3：更新后须重新启动 Host QEMU 进程，无须重新编译 Guest 内核或模块。
+
+查发布中的 committed 重检：Host 执行 `make -C CEMU/tests/cemu/kernel kv-refresh-probe`，
+同一 Guest 将上述 `--stage-test` 换为 `--refresh-test`。与正式算子一样，计数库遇到本组首个未下放页即停止扫描该组，继续重检其他布局；
+只计成功发布的 Decode 片段，不在逐次查页时读钟或写日志。每布局的“首个阻挡页之后”
+只计同组首个未下放页之后的查询，不含首个阻挡页；“推进次数”指该布局在一次重检中
+至少前进一次。报告按应用包归一，原始计数在 `decode-copy.csv`，分组总数在 `summary.json`。
+
 ## 下一阶段唯一设计入口（2026-11-17）
 
 **后续 KV I/O 改造以 [命令片段传输与增量聚合设计](FDM_KV_FRAGMENT_DESIGN.md) 为准。**
@@ -23,13 +110,12 @@ vLLM / Llama-3.1-8B 的接入设计见
 第一版限制完整向量分片，部分向量覆盖表留作后续扩展；同步/异步均须保留。
 
 片段路径已完成 vLLM OPT-13B B8/P1024/D16 的同步 pwrite 与异步 io_uring 双模式验收；
-须显式设置 `CEMU_FDM_KV_PROTOCOL=fragment`。两轮的完成策略、原始日志标识及性能口径见
+当前 FDM KV 只有这一种线格式，不用设置 `CEMU_FDM_KV_PROTOCOL`。通过 `CEMU_FDM_IO_MODE=sync|async` 选择完成策略。两轮的完成策略、原始日志标识及性能口径见
 [片段基线验收](FDM_KV_FRAGMENT_DESIGN.md#vllm-fragment-baseline)。
 早期整包设计稿已移除；必要的实现事实、历史验证和模块更新说明迁至
-[旧 I/O 基线与构建记录](FDM_KV_IO_BASELINE.md)。下文未显式指定 fragment 的旧实验命令仍运行 legacy，
-不能用其 PASS 代替片段协议验收。
+[旧 I/O 基线与构建记录](FDM_KV_IO_BASELINE.md)。历史整包实验请在对应提交复现；清理前的双协议基线为 CEMU `b3a5f1447` / linux-cemu `6ea4d927c`。
 
-## vLLM 异步槽位行为诊断（2026-11-16）
+## 历史：整包模式 vLLM 异步槽位行为诊断（2026-11-16，不适用于当前代码）
 
 用于观察直接提交 SQE、`IOSQE_ASYNC` 派发 io-wq 后的完整链路。仍用
 OPT-13B / B8 / P1024 / 16 次 Decode、32 LUN、11.2 GB/s 理想等效配置；
@@ -2285,6 +2371,39 @@ env CEMU_GUEST_ENV_FILE=/root/cemu-shared-cu129/env.sh \
 两个入口均使用共享目录内同一个 Release 客户端；KV 包格式、打包代码、设备端和 NAND 配置不变。
 复测时保存 `/root/cemu-shared-cu129/environment.json` 与 `resolved-freeze.txt`，并检查每轮日志中的
 NumPy 版本。恢复旧入口只需不设置 `CEMU_GUEST_ENV_FILE`，不删除原环境。
+
+## 完整 KV 实验复用 Guest
+
+完整 B8 推理也可以选择同 Guest 连跑。启动一次包含 `RELEASE_EXPERIMENT` 的
+Host QEMU（旧进程需退出一次；不改 Guest 内核）。Guest 中设置
+`export CEMU_KV_REUSE_VM=1` 后按原命令运行 `vllm-opt-guest-test.sh` 或
+`flexgen-b8-guest-test.sh`，例如按 sync → async → sync 顺序，使用相同输入及
+Softmax 标定；同步时选择 ioctl，异步时选择 uring。每次创建独立输出目录。
+开关默认关闭，保留原先解绑后仍能读取该轮 NAND 页的行为。
+
+复用时仅在推理、drain 和报告检查成功且 FDM 已清空后，脚本才向测试 namespace
+释放该 session/generation，并重新执行 INFO 检查。释放发生在计时窗口之外；
+它重建逻辑页映射和块分配器，不格式化或擦除 nvm.img，不卸载 FDMFS。
+失败、未解绑、仍有在途命令或身份不匹配时不会强制清理。Host 设备配置改变仍需重启。
+两种完整测试均只提取本轮新增的设备 trace，不截断 Host 原始日志。
+
+## 普通 FDM 同步写对照（无模型）
+
+在已启动的空闲 CEMU Guest 里以 root 执行：
+
+```sh
+bash /root/CEMU/femu-scripts/fdm-pwrite-guest-test.sh
+```
+
+对独立的普通 FDM 文件反复在偏移 0 同步写 4608 B，源缓冲的后 4096 B 页对齐；
+前 512 B 只是数据，不注册 KV、不进入槽位，也不运行算子。默认预热 128 次、采集
+4096 次并做末次读回校验。每次采样必须对应一条成功的 FDM 写命令；原始 Guest trace
+与 summary.json 保存在脚本打印的目录内。使用与 KV 基线相同的 Guest 内核和 QEMU
+启动参数；该对照是连续 QD1 写，不复现推理的请求间隔或设备负载。
+
+用同一 Guest 时钟看三段：syscall 入口到 SQ 写入、SQ 写入到 Guest 看到 CQE、
+看到 CQE 到 syscall 返回。outside_roundtrip 是第一段和第三段之和，不是第四段，
+包含调度，不等于纯 CPU 时间；中间段也不等于 DMA 时间。
 
 ## 按模式查接口
 

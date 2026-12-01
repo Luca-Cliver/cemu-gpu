@@ -22,7 +22,7 @@ def load_store(client):
         "fragment_store_under_test", PYTHON / "cemu_flexgen/fdm_kvbuffer_store.py")
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {"_cemu_client": SimpleNamespace(
-            CemuClient=Mock(return_value=client), MemoryRange=lambda *args: args)}):
+            CemuClient=Mock(return_value=client), MemoryRange=lambda *args: args, URING_DEPTH=64)}):
         spec.loader.exec_module(module)
     return module
 
@@ -31,7 +31,7 @@ class FragmentStoreTest(unittest.TestCase):
     def setUp(self):
         environment = {name: value for name, value in os.environ.items()
                        if not name.startswith("CEMU_")}
-        environment.update(CEMU_FDM_KV_PROTOCOL="fragment", CEMU_FDM_IO_MODE="sync")
+        environment.update(CEMU_FDM_IO_MODE="sync")
         patcher = patch.dict(os.environ, environment, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -55,6 +55,7 @@ class FragmentStoreTest(unittest.TestCase):
                         CEMU_FDM_MAX_INFLIGHT="3"):
                     self.client.reset_mock()
                     store = self.store(input_slots=slots).open()
+                    self.assertEqual(store.client_queue_depth, 64 if mode == "async" else 1)
                     descriptor = store._binding_descriptor()
                     self.assertEqual(len(descriptor), 120)
                     self.assertEqual(self.module.BIND_DESCRIPTOR.unpack_from(descriptor), (
@@ -72,22 +73,59 @@ class FragmentStoreTest(unittest.TestCase):
                     self.assertEqual(self.client.drain_writes.call_count, int(mode == "async"))
                     store.close()
 
-    def test_legacy_default_keeps_versions_and_positional_bind(self):
-        del os.environ["CEMU_FDM_KV_PROTOCOL"]
-        os.environ["CEMU_FDM_FRAGMENT_BYTES"] = "invalid-ignored-by-legacy"
-        for slots, mode, version, size in ((0, "sync", 1, 80), (1, "sync", 2, 88),
-                                           (2, "sync", 2, 88), (2, "async", 3, 120)):
-            with self.subTest(slots=slots, mode=mode), patch.dict(
-                    os.environ, CEMU_FDM_IO_MODE=mode, CEMU_IO_BACKEND="uring"):
-                self.client.reset_mock()
-                store = self.store(input_slots=slots).open()
-                descriptor = store._binding_descriptor()
-                self.assertEqual((len(descriptor), struct.unpack_from("<I", descriptor, 4)[0]),
-                                 (size, version))
-                self.assertEqual(struct.unpack_from("<Q", descriptor, 32)[0], store.input_bytes)
-                self.assertEqual(store.protocol, "legacy")
-                self.client.bind_fdm_kv_buffer.assert_called_once_with(descriptor)
-                store.close()
+    def test_legacy_configuration_fails_before_io(self):
+        with patch.dict(os.environ, CEMU_FDM_KV_PROTOCOL="legacy"), self.assertRaises(ValueError):
+            self.store()
+        self.client.bind_fdm_kv_buffer.assert_not_called()
+
+    def test_sync_banks_budget_and_wire_limit_are_independent(self):
+        with patch.dict(os.environ, CEMU_FDM_SYNC_BANKS="1", CEMU_FDM_FRAGMENT_BYTES="4608"):
+            store = self.store(input_bytes=4 * 1024**2 + 512, data_bytes=16 * 1024**2).open()
+            self.assertEqual(store.bank_bytes, 1024 * 4608)
+            self.assertEqual(store.slot_bytes, 4608)
+            self.assertEqual(struct.unpack_from("<Q", store._binding_descriptor(), 104)[0], store.input_bytes)
+            with patch.dict(os.environ, CEMU_FDM_IO_MODE="async", CEMU_IO_BACKEND="uring"):
+                async_store = self.store().open()
+                self.assertEqual(struct.unpack_from("<I", async_store._binding_descriptor(), 88)[0], 2)
+                self.assertEqual(async_store.bank_write_bytes, async_store.input_bytes)
+                with self.assertRaises(ValueError):
+                    self.store(input_slots=1)
+
+    def test_decode_packet_mapped_rows_wire_and_stream_frontiers(self):
+        store = self.store(batches=3, layers=2).open()
+        keys = np.arange(512, dtype=np.float16).reshape(1, 4, 128)
+        for slot, tokens in [(2, 3), (0, 2)]:
+            prefill = np.zeros((tokens, 2, 128), dtype=np.float16)
+            store.append_batch((slot * 2 + 1) * 2, 0, prefill, prefill)
+        rows = [(2, 3), (0, 2)]
+        store.append_batch(10, 3, keys, -keys, decode_rows=rows)
+        packet = self.client.write_range.call_args.args[1]
+        self.assertEqual(self.module.APPEND_HEADER.unpack_from(packet)[1], 3)
+        self.assertEqual(struct.unpack_from("<4I", packet, 88), (2, 3, 0, 2))
+        self.assertEqual(packet[512:], keys.tobytes() + (-keys).tobytes())
+        self.assertEqual(store._accepted, {10: 4, 11: 4, 2: 3, 3: 3})
+        with self.assertRaises(ValueError):
+            store.append_batch(10, 3, keys, -keys, decode_rows=rows)
+        self.assertEqual(self.client.write_range.call_count, 3)
+
+    def test_full_head_appends_keep_row_validation_and_drain_without_head_ledger(self):
+        store = self.store(batches=3, full_head_appends=True).open()
+        self.assertIsNone(store._accepted)
+        prefill = np.zeros((3, 2, 128), dtype=np.float16)
+        with self.assertRaisesRegex(ValueError, "every KV head"):
+            store.append_batch(0, 0, prefill[:, :1], prefill[:, :1])
+        self.client.write_range.assert_not_called()
+        store.append_batch(4, 0, prefill, prefill)
+        store.append_batch(0, 0, prefill[:2], prefill[:2])
+        keys = np.ones((1, 4, 128), dtype=np.float16)
+        with self.assertRaisesRegex(ValueError, "row coordinates"):
+            store.append_batch(4, 3, keys, keys, decode_rows=[(2, 3), (2, 3)])
+        store.append_batch(4, 3, keys, keys, decode_rows=[(2, 3), (0, 2)])
+        self.assertEqual(struct.unpack_from("<4I", self.client.write_range.call_args.args[1], 88),
+                         (2, 3, 0, 2))
+        store.close()
+        self.assertEqual(self.client.write_range.call_count, 4)
+        self.assertEqual(self.module.APPEND_HEADER.unpack_from(self.client.write_range.call_args.args[1])[3], 2)
 
     def test_fragment_bind_failure_does_not_fall_back(self):
         self.client.bind_fdm_kv_buffer.side_effect = RuntimeError("unsupported v4")
@@ -125,6 +163,40 @@ class FragmentStoreTest(unittest.TestCase):
         self.assertEqual(store.input_bytes, 512 + 2 * 4 * 40 * 1040 * 128 * 2)
         self.assertEqual(store.slot_bytes, 1310720)
 
+    def test_prepared_prefill_uses_existing_header_without_cpu_repack(self):
+        pool = Mock()
+        with patch.dict(sys.modules, {"_cemu_client": SimpleNamespace(KvPacketPool=lambda slots: pool)}):
+            store = self.store(direct_pack=True, gpu_prefill_pack=True).open()
+        plane = np.ones((2, 3, 128), dtype=np.float16)
+        keys, values = plane.transpose(1, 0, 2), (-plane).transpose(1, 0, 2)
+        prepared = bytearray(keys.nbytes + values.nbytes)
+        store.append_batch(0, 0, keys, values, prepared=prepared)
+        header, packet = self.client.write_kv_packet.call_args.args
+        self.assertIs(packet, prepared)
+        fields = self.module.APPEND_HEADER.unpack(header)
+        self.assertEqual(fields[7:], (512 + len(prepared), len(prepared), 0, 0, 0, 2, 0, 3, 1))
+        self.assertEqual(store._gpu_prefill_packets, 1)
+        pool.pack.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "prepared"):
+            store.append_batch(0, 3, keys, values, prepared=prepared)
+
+    def test_grouped_prepared_decode_preserves_rows_and_skips_repack(self):
+        pool = Mock()
+        with patch.dict(sys.modules, {"_cemu_client": SimpleNamespace(KvPacketPool=lambda slots: pool)}):
+            store = self.store(batches=2, direct_pack=True, gpu_prefill_pack=True).open()
+        keys = np.zeros((1, 2, 128), dtype=np.float16)
+        for stream in (0, 2):
+            store.append_batch(stream, 0, keys, keys, prepared=bytearray(keys.nbytes * 2))
+        pool.reset_mock()
+        keys = np.zeros((1, 4, 128), dtype=np.float16)
+        prepared = bytearray(keys.nbytes * 2)
+        store.append_batch(2, 1, keys, keys, prepared=prepared, decode_rows=[(1, 1), (0, 1)])
+        header, payload = self.client.write_kv_packet.call_args.args
+        self.assertIs(payload, prepared)
+        self.assertEqual(struct.unpack_from("<4I", header, self.module.APPEND_HEADER.size), (1, 1, 0, 1))
+        self.assertEqual(store._gpu_prefill_packets, 2)
+        pool.pack.assert_not_called()
+
     def test_original_write_and_fragment_pool_each_must_fit_mr1(self):
         with patch.dict(os.environ, CEMU_FDM_FRAGMENT_BYTES="4608"):
             with self.assertRaisesRegex(ValueError, "within MR1"):
@@ -160,34 +232,30 @@ class FragmentStoreTest(unittest.TestCase):
 
     def test_statistics_separate_fragment_counts_and_use_slot_bitmap(self):
         for mode in ("sync", "async"):
-            for protocol in ("fragment", "legacy"):
-                with self.subTest(mode=mode, protocol=protocol), patch.dict(
-                        os.environ, CEMU_FDM_IO_MODE=mode, CEMU_IO_BACKEND="uring",
-                        CEMU_FDM_KV_PROTOCOL=protocol):
-                    store = self.store(input_slots=2).open()
-                    keys = np.ones((16, 2, 128), dtype=np.float16)
-                    store.append_batch(0, 0, keys, keys)
-                    store.drain()
-                    header = bytearray(512)
-                    struct.pack_into("<2I", header, 0, 4, 424)
-                    struct.pack_into("<2I", header, 184, 1, 0)
-                    count = 8 if protocol == "fragment" else 1
-                    struct.pack_into("<11Q", header, 264, count, 32, *([0] * 9))
-                    offset = (424 + 152 + (store.slot_bytes // 4 + 7) // 8 + 7) // 8 * 8
-                    head = bytearray(1024)
-                    struct.pack_into("<4Q", head, offset % 512, 16, 16, 16, 16)
-                    self.client.read_range_bytes.side_effect = [header, head]
-                    stats = store.statistics()
-                    self.assertEqual(self.client.read_range_bytes.call_args.args,
-                                     (0, (offset % 512 + 40 + 511) // 512 * 512, offset // 512 * 512))
-                    self.assertEqual(stats["client_append_commands"], 1)
-                    self.assertEqual(stats["append_commands"], count)
-                    self.assertEqual(stats["device_fragment_commands"], count if protocol == "fragment" else 0)
-                    self.assertEqual(stats["protocol"], protocol)
-                    self.assertEqual(stats["input_pool_bytes"], 2 * store.slot_bytes)
-                    self.assertEqual(stats["accepted_stream0"], 16)
-                    self.assertEqual(stats["completion_policy"], "consumed" if mode == "async" else "received")
-                    store.close()
+            with self.subTest(mode=mode), patch.dict(
+                    os.environ, CEMU_FDM_IO_MODE=mode, CEMU_IO_BACKEND="uring"):
+                self.client.reset_mock()
+                store = self.store(input_slots=2).open()
+                keys = np.ones((16, 2, 128), dtype=np.float16)
+                store.append_batch(0, 0, keys, keys)
+                store.drain()
+                header = bytearray(512)
+                struct.pack_into("<2I", header, 0, 5, 392)
+                struct.pack_into("<2I", header, 184, 1, 0)
+                count = 8
+                struct.pack_into("<11Q", header, 264, count, 32, *([0] * 9))
+                struct.pack_into("<4Q", header, 392 + 24, 16, 16, 16, 16)
+                self.client.read_range_bytes.return_value = header
+                stats = store.statistics()
+                self.client.read_range_bytes.assert_called_once_with(0, 512, 0)
+                self.assertEqual(stats["client_append_commands"], 1)
+                self.assertEqual(stats["append_commands"], count)
+                self.assertEqual(stats["device_fragment_commands"], count)
+                self.assertEqual(stats["protocol"], "fragment")
+                self.assertEqual(stats["input_pool_bytes"], 2 * store.slot_bytes)
+                self.assertEqual(stats["accepted_stream0"], 16)
+                self.assertEqual(stats["completion_policy"], "consumed" if mode == "async" else "received")
+                store.close()
 
     def test_packet_trace_ids_are_application_scoped(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -238,12 +306,12 @@ class FragmentGuestScriptTest(unittest.TestCase):
             prefix = source.split("if (( $# > 1 ));", 1)[0] if name == "vllm-opt" else source.split("stack_trace=", 1)[0]
             for mode in ("sync", "async"):
                 with self.subTest(name=name, mode=mode):
-                    output = self.shell(prefix + '\nprintf "%s %s" "$CEMU_FDM_KV_PROTOCOL" "$CEMU_FDM_FRAGMENT_BYTES"',
+                    output = self.shell(prefix + '\nprintf "%s" "$CEMU_FDM_FRAGMENT_BYTES"',
                                         CEMU_FDM_IO_MODE=mode)
-                    self.assertEqual(output, "legacy 1310720")
-                    output = self.shell(prefix + '\nprintf "%s %s" "$CEMU_FDM_KV_PROTOCOL" "$CEMU_FDM_FRAGMENT_BYTES"',
+                    self.assertEqual(output, "1310720")
+                    output = self.shell(prefix + '\nprintf "%s" "$CEMU_FDM_FRAGMENT_BYTES"',
                                         CEMU_FDM_IO_MODE=mode, CEMU_FDM_KV_PROTOCOL="fragment")
-                    self.assertEqual(output, "fragment 1310720")
+                    self.assertEqual(output, "1310720")
             for variable, value in (("CEMU_FDM_KV_PROTOCOL", "invalid"), ("CEMU_FDM_FRAGMENT_BYTES", "4609")):
                 with self.subTest(name=name, variable=variable), self.assertRaises(subprocess.CalledProcessError):
                     self.shell(prefix, **({"CEMU_FDM_KV_PROTOCOL": "fragment"} | {variable: value}))
@@ -264,33 +332,30 @@ class FragmentGuestScriptTest(unittest.TestCase):
                 block = source.split('cp -- /root/cemu-logs/device-timeline.jsonl "$run/device-timeline.jsonl"', 1)[1]
                 block = block.split('python "$ADAPTER/experiments/analyze_sparf_autonomous.py"', 1)[0] if name == "vllm-opt" else block.split('python3 instattention/experiments/analyze_sparf_autonomous.py', 1)[0]
                 for mode in ("sync", "async"):
-                    for protocol in ("fragment", "legacy"):
-                        with self.subTest(name=name, mode=mode, protocol=protocol):
-                            output = self.shell('python() { printf "python %s\\n" "$*"; }\n'
-                                                'python3() { python "$@"; }\n'
-                                                'cp() { printf "copy %s\\n" "$*"; }\n' + block,
-                                                CEMU_FDM_IO_MODE=mode, CEMU_FDM_KV_PROTOCOL=protocol,
-                                                trace="1", stack_trace="1", settings=str(settings),
-                                                run=directory, ADAPTER="/adapter")
-                            self.assertIn("fdm-slots.jsonl", output)
-                            self.assertEqual("pwrite_stack_trace.py analyze" in output,
-                                             mode == "sync" and protocol == "legacy")
-                            self.assertEqual("analyze_fdm_slots.py" in output,
-                                             name == "vllm-opt" and mode == "async" and protocol == "legacy")
+                    with self.subTest(name=name, mode=mode):
+                        output = self.shell('python() { printf "python %s\\n" "$*"; }\n'
+                                            'python3() { python "$@"; }\n'
+                                            'cp() { printf "copy %s\\n" "$*"; }\n' + block,
+                                            CEMU_FDM_IO_MODE=mode,
+                                            trace="1", stack_trace="1", settings=str(settings),
+                                            run=directory, ADAPTER="/adapter")
+                        self.assertIn("fdm-slots.jsonl", output)
+                        self.assertNotIn("pwrite_stack_trace.py analyze", output)
+                        self.assertNotIn("analyze_fdm_slots.py", output)
 
     def test_fragment_acceptance_does_not_equate_device_and_application_counts(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = Path(directory) / "slot-summary.json"
             summary.write_text("legacy output must not be read in fragment mode")
-            for name in ("vllm-opt", "flexgen-b8"):
+            for name, layers in (("vllm-opt", 40), ("vllm-opt", 32), ("flexgen-b8", 40)):
                 source = (SCRIPTS / (name + "-guest-test.sh")).read_text()
                 block = "assert stats['protocol']" + source.split("assert stats['protocol']", 1)[1]
                 block = block.split("assert stats['client_appended_head_tokens']", 1)[0]
-                count = 8 * 40 * 17 if name == "vllm-opt" else 40 * 17
+                count = 8 * layers * 17 if name == "vllm-opt" else layers * 17
                 stats = dict(protocol="fragment", client_append_commands=count,
                              append_commands=count * 3, device_fragment_commands=count * 3,
                              device_append_command_unit="fragment")
-                context = dict(stats=stats, append_requests=count, os=os, json=json, Path=Path,
+                context = dict(stats=stats, layers=layers, append_requests=count, os=os, json=json, Path=Path,
                                sys=SimpleNamespace(argv=["check", str(Path(directory) / "result.json")]))
                 with self.subTest(name=name), patch.dict(os.environ, CEMU_FDM_KV_PROTOCOL="fragment"):
                     exec(block, context)

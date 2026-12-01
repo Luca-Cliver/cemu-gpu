@@ -9,7 +9,8 @@
 
 namespace cemu::instattention {
 
-struct AsyncKvWrites;
+struct KvWrites;
+struct PackedKv;
 struct AsyncAttentionWrites;
 
 enum class ProgramTarget {
@@ -66,6 +67,8 @@ public:
     void poll_writes();
     void drain_writes();
     void enable_async_attention();
+    void write_kv_packet(const void *header, std::size_t header_bytes, PackedKv packet,
+                         IoProfile *profile = nullptr);
 
     void write_range(std::size_t range_index,
                      const void *data,
@@ -115,7 +118,7 @@ private:
     bool memory_ranges_pinned_ = false;
     std::vector<MemoryRange> memory_ranges_;
     std::vector<int> memory_fds_;
-    std::unique_ptr<AsyncKvWrites> async_kv_;
+    std::unique_ptr<KvWrites> kv_writes_;
     std::unique_ptr<AsyncAttentionWrites> async_attention_;
 };
 

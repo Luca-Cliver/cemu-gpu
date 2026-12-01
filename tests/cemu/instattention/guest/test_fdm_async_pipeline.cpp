@@ -62,14 +62,16 @@ int main(int argc, char **argv)
                                  {root + "/data", 0, 16 * 1024 * 1024}}, true);
         kv.load_program("pipeline-aggregate", argv[1], "fdm_kv_aggregate");
         kv.activate_program();
-        FDMKV_BindIoParams_t binding = {};
+        FDMKV_BindFragmentParams_t binding = {};
         binding.slots.base = {CEMU_FDM_KV_BIND_MAGIC,
-            synchronous ? CEMU_FDM_KV_BIND_SLOTS_VERSION : CEMU_FDM_KV_BIND_IO_VERSION,
+            CEMU_FDM_KV_BIND_FRAGMENT_VERSION,
             1, 16, 4321, 1, 2 * 1024 * 1024, {1, 1, 2, 128, 1600, 8, 2, 4096, 0}};
         binding.slots.input_slots = 2;
-        binding.slots.transfer_protocol = synchronous ? 1 : 2;
-        binding.io = {FDM_KV_COMPLETE_CONSUMED, 0, 2, 4096, 1, 96, 1600};
-        kv.bind_fdm_kv_buffer(&binding, synchronous ? sizeof(binding.slots) : sizeof(binding));
+        binding.slots.transfer_protocol = CEMU_FDM_KV_TRANSFER_FRAGMENT_PROTOCOL;
+        binding.completion_policy = synchronous ? FDM_KV_COMPLETE_RECEIVED : FDM_KV_COMPLETE_CONSUMED;
+        binding.max_pending_commands = 65536;
+        binding.window_tokens = 1600;
+        kv.bind_fdm_kv_buffer(&binding, sizeof(binding), 2 * 1024 * 1024, synchronous ? 1 : 2);
 
         std::vector<MemoryRange> ranges;
         const unsigned sizes[] = {1024, 8192, 512, 1024, 1024, 512, 512, 512, 512, 512, 512};
@@ -125,7 +127,8 @@ int main(int argc, char **argv)
         auto bytes = kv.read_range(0, 512);
         FDMKV_Buffer_t final;
         std::memcpy(&final, bytes.data(), sizeof(final));
-        require(final.sealed && !final.failed && final.stats.append_commands == 17 &&
+        require(final.sealed && !final.failed && final.stats.append_commands >= 17 &&
+                final.stats.appended_head_tokens == 2 * (1536 + 16) &&
                 final.stats.write_bytes && final.stats.read_bytes &&
                 !final.stats.staged_pages && !final.stats.inflight_blocks, "pipeline drain/statistics");
         kv.release_memory_ranges();

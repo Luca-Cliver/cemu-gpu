@@ -1,6 +1,7 @@
 """Analyze command-scoped input occupancy, not original application packets."""
 
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
@@ -25,11 +26,12 @@ def analyze(path, latest_session=False):
             if not line.strip():
                 continue
             row = json.loads(line)
-            if row.get("version") != 2 or row.get("protocol") != "fragment":
+            if row.get("version") not in (2, 3) or row.get("protocol") != "fragment":
                 continue
             if row.get("clock") != "device_virtual_ns":
                 raise ValueError("Unsupported fragment trace clock")
-            key = tuple(row[name] for name in ("controller", "session", "generation", "transfer_id"))
+            id_field = "command_id" if row["version"] == 3 else "transfer_id"
+            key = (row["controller"], row["session"], row["generation"], row[id_field])
             command = commands.setdefault(key, {"events": {}, "slot": None,
                 "policy": row["completion_policy"], "slots": row["slots"]})
             event = row["event"]
@@ -42,6 +44,8 @@ def analyze(path, latest_session=False):
                 if not 0 <= row["slot"] < row["slots"]:
                     raise ValueError(f"Invalid fragment slot: {key}")
                 command["slot"] = row["slot"]
+                command["offset"] = row.get("grant_offset", 0)
+                command["capacity"] = row.get("slot_bytes")
             if event == "received":
                 if row["bytes"] < 512 or not 0 <= row["payload_bytes"] <= row["bytes"] - 512:
                     raise ValueError(f"Invalid fragment length: {key}")
@@ -68,21 +72,50 @@ def analyze(path, latest_session=False):
         if ordered != sorted(ordered) or events["completed"] < completion_floor:
             raise ValueError(f"Invalid fragment completion/lifecycle ordering: {key}")
         occupied = (events["granted"], events["consumed"])
-        occupancy[key[:3] + (command["slot"],)].append(occupied)
+        offset, capacity = command["offset"], command["capacity"]
+        if offset < 0 or offset % 512 or (capacity is not None and offset + command["bytes"] > capacity):
+            raise ValueError("Fragment outside input slot")
+        occupancy[key[:3] + (command["slot"],)].append((*occupied, offset, command["bytes"]))
         sessions[key[:3]].append(command)
         completed.append(command)
+    owned = defaultdict(list)
     for key, spans in occupancy.items():
-        spans.sort()
-        if any(following[0] < previous[1] for previous, following in zip(spans, spans[1:])):
-            raise ValueError(f"Slot overwritten before consumption: {key}")
+        periods = []
+        for start, end, offset, size in sorted(spans):
+            if periods and start < periods[-1][1]:
+                if offset < watermark:
+                    raise ValueError(f"Slot overwritten before consumption: {key}")
+                periods[-1][1] = max(periods[-1][1], end)
+            else:
+                periods.append([start, end])
+            watermark = offset + size
+        owned[key[:3]].extend(periods)
     sizes = Counter(command["bytes"] for command in completed if command["operation"] == 1)
     session_rows = []
     for key, rows in sessions.items():
+        consumes = defaultdict(list)
+        for cmd in rows:
+            if cmd["operation"] == 1:
+                consumes[cmd["slot"]].append((cmd["events"]["consume_begin"], cmd["events"]["consumed"]))
+        for spans in consumes.values():
+            spans.sort()
+        tails = [cmd for cmd in rows if cmd["operation"] == 1 and cmd["offset"]]
+        overlapped = 0
+        for cmd in tails:
+            received = cmd["events"]["received"]
+            for slot, spans in consumes.items():
+                if slot != cmd["slot"]:
+                    pos = bisect_right(spans, (received, float("inf"))) - 1
+                    if pos >= 0 and received < spans[pos][1]:
+                        overlapped += 1
+                        break
         session_rows.append(dict(controller=key[0], session=key[1], generation=key[2],
-            peak_occupied=peak_overlap((row["events"]["granted"], row["events"]["consumed"]) for row in rows),
+            tail_fragments=len(tails), tail_received_during_other_consume=overlapped,
+            peak_occupied=peak_overlap(owned[key]),
+            peak_resident_fragments=peak_overlap((row["events"]["granted"], row["events"]["consumed"]) for row in rows),
             peak_waiting=peak_overlap((row["events"]["queued"], row["events"]["granted"]) for row in rows),
             admission_wait_sum_ms=sum(row["events"]["granted"] - row["events"]["queued"] for row in rows) / 1e6,
-            slot_owned_sum_ms=sum(row["events"]["consumed"] - row["events"]["granted"] for row in rows) / 1e6))
+            slot_owned_sum_ms=sum(end - start for start, end in owned[key]) / 1e6))
     return dict(version=1, protocol="fragment", id_scope="device-local diagnostic command; not a wire packet ID",
         clock="device_virtual_ns", commands=len(commands), complete_commands=len(completed), issues=issues,
         append_commands=sum(sizes.values()), drain_commands=sum(row["operation"] == 2 for row in completed),

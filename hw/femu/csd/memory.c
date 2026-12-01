@@ -28,6 +28,12 @@ static bool memory_access_lock(MemoryNamespace *memory, uint64_t offset,
                                          bytes ? bytes : 1);
     if (protected) {
         g_mutex_lock(&memory->fdm_kv_lock);
+        FDMKV_Binding_t *binding = memory->fdm_kv_binding;
+        g_mutex_lock(&binding->fragment_rx_lock);
+        /* 普通 MR 读写可能覆盖多个 input；仅此旁路需要等待正在进行的槽 DMA。 */
+        for (uint32_t index = 0; index < binding->buffer->input_slots; index++) {
+            g_mutex_lock(&binding->slot_tasks[index].payload_lock);
+        }
     }
     return protected;
 }
@@ -35,6 +41,11 @@ static bool memory_access_lock(MemoryNamespace *memory, uint64_t offset,
 static void memory_access_unlock(MemoryNamespace *memory, bool protected)
 {
     if (protected) {
+        FDMKV_Binding_t *binding = memory->fdm_kv_binding;
+        for (uint32_t index = binding->buffer->input_slots; index; index--) {
+            g_mutex_unlock(&binding->slot_tasks[index - 1].payload_lock);
+        }
+        g_mutex_unlock(&binding->fragment_rx_lock);
         g_mutex_unlock(&memory->fdm_kv_lock);
     }
     g_rw_lock_reader_unlock(&memory->fdm_kv_binding_lock);
@@ -108,50 +119,20 @@ static uint16_t memory_write(NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
     bool protected = memory_access_lock(memory, sb, wl);
     FDM_IO_STAMP(req, locked);
     FDMKV_Binding_t *binding = memory->fdm_kv_binding;
-    bool input = false;
-    uint32_t slot_index = 0;
-    uint64_t transfer_id = le32_to_cpu(write->rsvd13[0]) |
-                           ((uint64_t)le32_to_cpu(write->rsvd13[1]) << 32);
-    uint64_t packet_bytes = le32_to_cpu(write->rsvd13[2]);
     uint8_t *destination = backend_addr(ns->backend, sb);
     bool attention_input = false;
     ret = fdm_attention_io_write(ns, req, sb, wl, &attention_input);
     if (attention_input) goto out;
-    ret = fdm_kv_write_check(binding, sb, wl, &input);
-    if (ret) {
-        goto out;
-    }
-    if (input && binding->slot_tasks) {
-        FDMKV_ReceiveResult acquired = fdm_kv_slot_acquire(binding->buffer,
-            transfer_id, packet_bytes, sb - binding->input_sb, wl, &slot_index, &destination);
-        if (acquired != FDM_KV_RECEIVE_ACCEPTED) {
-            ret = (acquired == FDM_KV_RECEIVE_BUSY ? NVME_CMD_SEQ_ERROR : NVME_INVALID_FIELD) | NVME_DNR;
-            goto out;
-        }
-    } else if (transfer_id || packet_bytes) {
+    if (fdm_kv_range_overlaps(binding, sb, wl ? wl : 1)) {
         ret = NVME_INVALID_FIELD | NVME_DNR;
         goto out;
-    }
-    if (input && req->fdm_io_trace.enabled) {
-        req->fdm_io_trace.session = binding->buffer->identity.session_id;
-        req->fdm_io_trace.packet_id = binding->slot_tasks ?
-            binding->buffer->slots[slot_index].receive->next_request_id :
-            binding->buffer->receive->next_request_id;
     }
     FDM_IO_STAMP(req, dma_begin);
     int dma_status = dma_write_prp(n, destination, wl, prp1, prp2);
     FDM_IO_STAMP(req, dma_end);
     if (dma_status) {
         femu_err("memory_write: dma_read_prp error\n");
-        if (input) {
-            if (binding->slot_tasks) {
-                fdm_kv_slot_fail(binding->buffer, slot_index);
-            } else {
-                fdm_kv_receive_fail(binding->buffer);
-            }
-            backend_cuda_mark_host_dirty(ns->backend, destination, wl);
-        }
-        ret = input ? NVME_DATA_TRAS_ERROR | NVME_DNR : NVME_DNR;
+        ret = NVME_DNR;
         goto out;
     }
 
@@ -163,46 +144,9 @@ static uint16_t memory_write(NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
     req->stat.reqlat += wl / 2;
     req->stat.expire_time += wl / 2;
     req->cqe.n.result = wl;
-    if (input) {
-        FDMKV_ReceiveResult result = binding->slot_tasks ?
-            fdm_kv_slot_record(binding->buffer, slot_index, sb - binding->input_sb,
-                               wl, req->stat.expire_time) :
-            fdm_kv_receive_record(binding->buffer, sb - binding->input_sb, wl, req->stat.expire_time);
-        FDMKV_ReceiveState_t *receive = binding->slot_tasks ?
-            binding->buffer->slots[slot_index].receive : binding->buffer->receive;
-        if (result == FDM_KV_RECEIVE_READY) {
-            if (req->fdm_io_trace.enabled) {
-                req->fdm_io_trace.operation = receive->header.operation;
-                req->fdm_io_trace.packet_id = receive->header.request_id;
-                req->fdm_io_trace.token_first = receive->header.token_first;
-            }
-            if (binding->aggregate_program) {
-                if (binding->slot_tasks) {
-                    binding->slot_tasks[slot_index].pending = req;
-                } else {
-                    binding->pending_write = req;
-                }
-                req->fdm_kv_pending = true;
-                req->stat.expire_time = MAX(req->stat.expire_time,
-                    receive->max_write_ready_ns);
-            } else {
-                femu_err("FDM KV receive-only binding cannot aggregate; write not acknowledged\n");
-                ret = NVME_INVALID_OPCODE | NVME_DNR;
-            }
-        } else if (result != FDM_KV_RECEIVE_ACCEPTED) {
-            ret = NVME_INVALID_FIELD | NVME_DNR;
-        }
-    }
 out:
     if (req->fdm_io_trace.enabled) {
-        req->fdm_io_trace.input = input;
         req->fdm_io_trace.model_ready = req->stat.expire_time;
-    }
-    if (input) {
-        backend_cuda_mark_host_dirty(ns->backend, binding->buffer, binding->buffer->meta_bytes);
-        if (binding->buffer->failed) {
-            g_cond_broadcast(&binding->aggregate_wake);
-        }
     }
     if (ret) {
         req->cqe.n.result = 0;

@@ -65,7 +65,7 @@ Python3_add_library(_cemu_client MODULE
     guest/pybind_module.cpp
     ../util.c
 )
-target_link_libraries(_cemu_client PRIVATE cemu_io_transport)
+target_link_libraries(_cemu_client PRIVATE cemu_io_transport ${CMAKE_DL_LIBS})
 
 include(CTest)
 if(BUILD_TESTING)
@@ -112,20 +112,6 @@ if(BUILD_TESTING)
     target_link_libraries(test_fdm_async_guest PRIVATE cemu_io_transport)
     add_test(NAME fdm_async_guest COMMAND test_fdm_async_guest)
     set_tests_properties(fdm_async_guest PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-    add_executable(test_fdm_ingress guest/test_fdm_ingress.c
-        ../../../hw/femu/fdm_kv_admission.c ../../../hw/femu/fdm_kv_ingress.c)
-    target_include_directories(test_fdm_ingress PRIVATE ../../../hw/femu)
-    target_compile_features(test_fdm_ingress PRIVATE c_std_11)
-    target_compile_options(test_fdm_ingress PRIVATE -Wall -Wextra -Werror)
-    add_test(NAME fdm_ingress COMMAND test_fdm_ingress)
-    set_tests_properties(fdm_ingress PROPERTIES TIMEOUT 30)
-    add_executable(test_fdm_admission guest/test_fdm_admission.c
-        ../../../hw/femu/fdm_kv_admission.c)
-    target_include_directories(test_fdm_admission PRIVATE ../../../hw/femu)
-    target_compile_features(test_fdm_admission PRIVATE c_std_11)
-    target_compile_options(test_fdm_admission PRIVATE -Wall -Wextra -Werror)
-    add_test(NAME fdm_admission COMMAND test_fdm_admission)
-    set_tests_properties(fdm_admission PROPERTIES TIMEOUT 30)
     add_executable(test_io_transport guest/test_io_transport.cpp guest/cemu_client.cpp ../util.c)
     target_link_libraries(test_io_transport PRIVATE cemu_io_transport)
     if(CEMU_HAVE_URING)

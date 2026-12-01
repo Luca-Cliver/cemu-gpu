@@ -70,7 +70,6 @@ struct bio_set { unsigned unused; };
 struct bio {
     struct bio *bi_next;
     struct {
-        uint64_t transfer_id, descriptor_dma;
         const struct cemu_fdm_fragment_io *fragment;
     } bi_cemu;
     struct bvec_iter bi_iter;
@@ -307,6 +306,9 @@ static void test_ranges(void)
     struct cemu_fdm_fragment_io io = make_io(4096);
     struct cemu_fdm_fragment_header header;
     assert(cemu_fdm_fragment_limit(1310720, 1310720, 167772160) == 1306624);
+    assert(cemu_fdm_fragment_limit(4198400, 1310720, 4194304) == 1306624);
+    assert(cemu_fdm_fragment_limit(1310720, 4198400, 4194304) == 1306624);
+    assert(cemu_fdm_fragment_limit(4198400, 4198400, 4194304) >= 4194304);
     assert(cemu_fdm_fragment_limit(8192, 8192, 8192) == 4096);
     assert(cemu_fdm_fragment_limit(1024, 8192, 512) == 512);
     assert(!cemu_fdm_fragment_limit(512, 8192, 512));
@@ -346,13 +348,6 @@ static void test_prepare_rejection(void)
     assert(nvme_cemu_prepare_fragment(&device, &request) == BLK_STS_IOERR);
     assert(!allocation_calls);
     request.integrity = false;
-    bio.bi_cemu.transfer_id = 7;
-    assert(nvme_cemu_prepare_fragment(&device, &request) == BLK_STS_IOERR);
-    assert(!allocation_calls);
-    bio.bi_cemu.transfer_id = 0;
-    bio.bi_cemu.descriptor_dma = 0x8000;
-    assert(nvme_cemu_prepare_fragment(&device, &request) == BLK_STS_IOERR);
-    bio.bi_cemu.descriptor_dma = 0;
     bio.bi_next = &bio;
     assert(nvme_cemu_prepare_fragment(&device, &request) == BLK_STS_IOERR);
     bio.bi_next = NULL;

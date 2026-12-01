@@ -18,6 +18,33 @@ struct FreeWriteBuffer {
 
 using WriteBufferOwner = std::unique_ptr<void, FreeWriteBuffer>;
 
+inline WriteBufferOwner allocate_write_buffer(std::size_t bytes, std::size_t alignment)
+{
+    void *base = nullptr;
+    int status = posix_memalign(&base, alignment, bytes);
+    if (status)
+        throw std::system_error(status, std::generic_category(), "owned write allocation");
+    return WriteBufferOwner(base);
+}
+
+inline WriteBufferOwner make_attention_write_buffer(const void *header, std::size_t header_bytes,
+                                                    const void *payload, std::size_t payload_bytes,
+                                                    std::size_t wire_bytes)
+{
+    constexpr std::size_t payload_offset = 512;
+    if (!header || header_bytes > payload_offset || !payload || wire_bytes < payload_offset ||
+        payload_bytes > wire_bytes - payload_offset)
+        throw std::invalid_argument("invalid Attention write buffer layout");
+    auto owner = allocate_write_buffer(wire_bytes, 4096);
+    auto *data = static_cast<std::uint8_t *>(owner.get());
+    // 直接填最终的 DMA 源缓冲区，只清零头部和有效载荷以外的填充。
+    std::memcpy(data, header, header_bytes);
+    std::memset(data + header_bytes, 0, payload_offset - header_bytes);
+    std::memcpy(data + payload_offset, payload, payload_bytes);
+    std::memset(data + payload_offset + payload_bytes, 0, wire_bytes - payload_offset - payload_bytes);
+    return owner;
+}
+
 class OwnedWriteBuffer {
 public:
     OwnedWriteBuffer(const void *source, std::size_t source_bytes, std::size_t wire_bytes,
@@ -32,13 +59,8 @@ public:
         if (wire_bytes > std::numeric_limits<std::size_t>::max() - shift) {
             throw std::overflow_error("owned write buffer size overflow");
         }
-        void *base = nullptr;
-        int status = posix_memalign(&base, page_bytes, wire_bytes + shift);
-        if (status) {
-            throw std::system_error(status, std::generic_category(), "owned write allocation");
-        }
-        owner_.reset(base);
-        data_ = static_cast<std::uint8_t *>(base) + shift;
+        owner_ = allocate_write_buffer(wire_bytes + shift, page_bytes);
+        data_ = static_cast<std::uint8_t *>(owner_.get()) + shift;
         // 复用唯一一次源复制；不预先清零随后马上被覆盖的大块 KV。
         std::memcpy(data_, source, source_bytes);
         std::memset(data_ + source_bytes, 0, wire_bytes - source_bytes);

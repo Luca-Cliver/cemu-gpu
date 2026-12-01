@@ -85,6 +85,8 @@ std::size_t UringWriteRequest::result() const
     return size_;
 }
 
+UringWriteQueue::UringWriteQueue() : max_requests_(0), max_bytes_(0) {}
+
 UringWriteQueue::UringWriteQueue(std::size_t max_requests, std::size_t max_bytes)
     : max_requests_(max_requests), max_bytes_(max_bytes)
 {
@@ -122,19 +124,21 @@ void UringWriteQueue::wait_locked()
 }
 
 void UringWriteQueue::submit(int descriptor, const void *data, std::size_t size,
-                             std::uint64_t offset, std::size_t prefix_bytes)
+                             std::uint64_t offset, std::size_t prefix_bytes,
+                             std::shared_ptr<void> source_owner)
 {
-    if (!data || !size || size > max_bytes_)
+    if (!data || !size || (max_requests_ && size > max_bytes_))
         throw std::invalid_argument("async write exceeds source buffer budget");
     std::lock_guard<std::mutex> guard(mutex_);
     reap_locked();
-    // 额度在复制源数据和提交 SQE 之前取得，不能用 SQ 空位代替在途数量。
-    while (!failure_ && (pending_.size() >= max_requests_ || size > max_bytes_ - bytes_)) {
+    // KV 只跟踪完成和错误，准入由 FDMFS 控制；Attention 输入保留自己的预算。
+    while (max_requests_ && !failure_ &&
+           (pending_.size() >= max_requests_ || size > max_bytes_ - bytes_)) {
         wait_locked();
         reap_locked();
     }
     if (failure_) std::rethrow_exception(failure_);
-    auto request = uring_submit_write(descriptor, data, size, offset, prefix_bytes);
+    auto request = uring_submit_write(descriptor, data, size, offset, prefix_bytes, std::move(source_owner));
     try {
         pending_.push_back({request, size});
     } catch (...) {
@@ -209,6 +213,7 @@ struct Request {
     void *data = nullptr;
     std::shared_ptr<std::vector<std::uint8_t>> owned_data;
     WriteBufferOwner owned_write;
+    std::shared_ptr<void> source_owner;
     std::size_t size;
     std::uint64_t offset = 0;
     std::uint64_t source_offset = 0;
@@ -219,9 +224,10 @@ struct Request {
 
     void trace_finish(int status, bool error)
     {
-        bool owned = bool(owned_write);
+        bool owned = bool(owned_write) || bool(source_owner);
         // CQ 已观察到（或提交前失败），此时释放源内存安全；然后才发布 Future。
         owned_write.reset();
+        source_owner.reset();
         trace.stamp(trace.released);
         const char *name = operation == Operation::Execute ? "execute" :
             operation == Operation::Read ? "read" : operation == Operation::Write ? "write" : "copy";
@@ -263,7 +269,7 @@ class UringTransport {
 public:
     UringTransport()
     {
-        int status = io_uring_queue_init(64, &ring_, IORING_SETUP_SQE128 | IORING_SETUP_CQE32);
+        int status = io_uring_queue_init(kUringDepth, &ring_, IORING_SETUP_SQE128 | IORING_SETUP_CQE32);
         if (status < 0) throw std::system_error(-status, std::generic_category(), "io_uring_queue_init");
         wake_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (wake_ < 0) {
@@ -296,7 +302,7 @@ public:
         request->trace.stamp(request->trace.ready);
         auto result = request->promise.get_future();
         std::unique_lock<std::mutex> guard(mutex_);
-        space_.wait(guard, [this] { return failure_ || stopping_ || active_.size() < 64; });
+        space_.wait(guard, [this] { return failure_ || stopping_ || active_.size() < kUringDepth; });
         if (failure_) std::rethrow_exception(failure_);
         if (stopping_) throw std::runtime_error("io_uring transport is closing");
         request->trace.stamp(request->trace.queued);
@@ -501,14 +507,20 @@ ssize_t uring_write(int descriptor, const void *data, std::size_t size, std::uin
 }
 
 UringWriteRequest uring_submit_write(int descriptor, const void *data, std::size_t size,
-                                    std::uint64_t offset, std::size_t prefix_bytes)
+                                    std::uint64_t offset, std::size_t prefix_bytes,
+                                    std::shared_ptr<void> source_owner)
 {
     if (!data || !size || size > INT_MAX || offset > INT64_MAX - size)
         throw std::invalid_argument("invalid async file write range");
     auto request = std::make_shared<Request>(Operation::Write, descriptor, size);
-    OwnedWriteBuffer buffer(data, size, size, prefix_bytes);
-    request->data = buffer.data();
-    request->owned_write = buffer.release_owner();
+    if (source_owner) {
+        request->data = const_cast<void *>(data);
+        request->source_owner = std::move(source_owner);
+    } else {
+        OwnedWriteBuffer buffer(data, size, size, prefix_bytes);
+        request->data = buffer.data();
+        request->owned_write = buffer.release_owner();
+    }
     request->trace.classify(request->data, size);
     request->offset = offset;
     request->force_async = true;
@@ -528,7 +540,8 @@ ssize_t uring_copy(int source, int destination, std::size_t size,
 }
 
 #else
-UringWriteRequest uring_submit_write(int, const void *, std::size_t, std::uint64_t, std::size_t)
+UringWriteRequest uring_submit_write(int, const void *, std::size_t, std::uint64_t, std::size_t,
+                                     std::shared_ptr<void>)
 {
     throw std::runtime_error("io_uring backend was not compiled");
 }

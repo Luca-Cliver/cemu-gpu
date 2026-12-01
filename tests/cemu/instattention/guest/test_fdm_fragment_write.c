@@ -56,7 +56,6 @@ struct bio {
     struct { size_t bi_size; u64 bi_sector; } bi_iter;
     struct {
         const struct cemu_fdm_fragment_io *fragment;
-        u64 transfer_id, descriptor_dma;
     } bi_cemu;
     unsigned bi_opf;
     int bi_status;
@@ -172,7 +171,6 @@ static void submit_bio(struct bio *bio)
     struct cemu_fdm_fragment_header header;
 
     assert(bio->bi_opf & REQ_NOMERGE);
-    assert(!bio->bi_cemu.transfer_id && !bio->bi_cemu.descriptor_dma);
     if (!fragment) {
         const struct cemu_fdm_fragment_header *control = (void *)expected_payload;
         assert(bio->bi_iter.bi_size == 512);
@@ -185,6 +183,8 @@ static void submit_bio(struct bio *bio)
     }
     assert(cemu_fdm_fragment_build(fragment, bio->bi_iter.bi_sector,
                                    bio->bi_iter.bi_size, &header));
+    if (le32_to_cpu(header.version) == CEMU_FDM_KV_FRAGMENT_ROWS_VERSION)
+        assert(!memcmp(header.reserved, expected_payload - 512 + sizeof(struct cemu_fdm_packet_header), 16));
     assert(le64_to_cpu(header.payload_offset) ==
            (bio->bi_iter.bi_sector - fragment->input_sector) * 512);
     valid_bytes += le64_to_cpu(header.payload_length);
@@ -606,6 +606,18 @@ int main(void)
     test_bio_boundaries();
     test_registration();
     test_tail_padding();
+    reset();
+    struct iov_iter mapped = packet(8192);
+    struct cemu_fdm_packet_header *mapped_header = (void *)application;
+    mapped_header->version = cpu_to_le32(CEMU_FDM_KV_PACKET_ROWS_VERSION);
+    mapped_header->batch_count = cpu_to_le32(2);
+    mapped_header->head_count = cpu_to_le32(8);
+    mapped_header->token_count = cpu_to_le32(1);
+    __le32 rows[] = {0, 0, cpu_to_le32(3), cpu_to_le32(5)};
+    memcpy(application + sizeof(*mapped_header), rows, sizeof(rows));
+    struct kiocb mapped_iocb = {.ki_filp = &file};
+    assert(fdmfs_fragment_write_iter(&mapped_iocb, &mapped) == 8704);
+    assert(copied_bytes == 88 + 16 && bio_calls == 2);
     reset();
     struct iov_iter iter = packet(512);
     struct kiocb iocb = { .ki_filp = &file };

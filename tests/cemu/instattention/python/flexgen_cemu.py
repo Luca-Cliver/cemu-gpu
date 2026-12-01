@@ -47,9 +47,9 @@ def arguments():
     parser.add_argument("--fdm-meta-bytes", type=int, default=64 * 1024**2)
     parser.add_argument("--fdm-data-bytes", type=int, default=3968 * 1024**2)
     parser.add_argument("--fdm-input-slots", type=int, choices=(0, 1, 2), default=0,
-                        help="0: legacy input; 1/2: tagged synchronous input slots")
+                        help="device fragment slots: 0 (auto: 2), 1 or 2")
     parser.add_argument("--fdm-input-bytes", type=int, default=None,
-                        help="capacity of each KV input slot; default fits a whole-layer packet")
+                        help="maximum application write size; independent of the device fragment slots")
     parser.add_argument("--channels-per-page", type=int, default=8)
     parser.add_argument("--write-batch-pages", type=int, default=256)
     parser.add_argument("--attention-slots", type=int, default=2)

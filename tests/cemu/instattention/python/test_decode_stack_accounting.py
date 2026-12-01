@@ -98,6 +98,10 @@ class DecodeStackAccountingTest(unittest.TestCase):
         self.assertEqual(broad["preparation"]["min_ns"], 10)
         self.assertEqual(broad["transfer_api_and_wait"]["min_ns"], 9)
         self.assertGreater(broad["broad_software_union"]["min_ns"], broad["syscall_outside_own_device"]["min_ns"])
+        trace["intervals"].append(dict(name="decode.value_sum_wall", start_ns=850, end_ns=900))
+        updated = analyze_decode_stack(trace, calls, devices, alignment)["broad_stack"]
+        self.assertEqual(updated["algorithm_value_sum"]["min_ns"], 50)
+        self.assertEqual(updated["broad_software_union"], broad["broad_software_union"])
 
     def test_payload_child_scopes_do_not_double_count_software_time(self):
         trace, calls, devices, alignment = self.vllm_fixture()

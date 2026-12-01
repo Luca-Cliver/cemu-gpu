@@ -3,7 +3,6 @@
 
 #include <stdbool.h>
 #include "fdm_kv_buffer_abi.h"
-#include "fdm_kv_reorder.h"
 #include "fdm_kv_fragment_aggregate.h"
 
 typedef struct FDMKV_InitParams
@@ -25,14 +24,11 @@ typedef struct FDMKV_InitParams
     uint32_t nand_channels;
     uint32_t block_pages;
     uint32_t batch_pages;
-    uint64_t reorder_window_tokens;
-    FDMKV_Reorder **reorder;
     uint64_t fragment_window_tokens;
     FDMKV_FragmentProgress **fragment_progress;
 } FDMKV_InitParams_t;
 
 bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **result);
-bool fdm_kv_reorder_drain_valid(const FDMKV_Buffer_t *buffer, const FDMKV_Reorder *reorder);
 bool fdm_kv_fragment_drain_valid(const FDMKV_Buffer_t *buffer,
                                 const FDMKV_FragmentProgress *progress);
 

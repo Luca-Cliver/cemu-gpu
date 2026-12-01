@@ -400,7 +400,7 @@ def phase_accounting(trace, pairs, service, alignment, attention_records, device
     io_calls = [span for name, spans in named.items() if name.endswith(".call_wall") for span in spans]
     preparation = [span for name, spans in named.items()
                    if name.endswith((".store_append_wall", ".metadata_wall", ".value_mean_prepare_wall",
-                                     ".append_wall", ".mean_and_rows_wall", ".value_sum_wall"))
+                                     ".append_wall", ".mean_and_rows_wall"))
                    for span in spans]
     preparation = interval_subtract(preparation, io_calls)
     syscalls = [(call["enter"], call["exit"]) for call, _, _ in pairs]
@@ -446,6 +446,7 @@ def phase_accounting(trace, pairs, service, alignment, attention_records, device
                    ("decode", "framework.decode_iterations_wall"),
                    ("drain", "pipeline.final_flush_wall"))
     if vllm:
+        value_sums = named["prefill.value_sum_wall"] + named["decode.value_sum_wall"]
         phase_names = tuple((phase, f"vllm.{phase}.step_wall") for phase in ("prefill", "decode", "mixed")) + (
             ("drain", "terminal_drain.wall"),)
         result["notes"][0] = "Phase windows are actual vLLM worker execute/sample intervals; frontend scheduling gaps are excluded."
@@ -461,6 +462,8 @@ def phase_accounting(trace, pairs, service, alignment, attention_records, device
         clipped_waits = interval_intersection(windows, waits)
         groups = dict(append_syscalls=clipped_syscalls, client_preparation=clipped_preparation,
                       main_thread_blocking_wait=clipped_waits)
+        if vllm:
+            groups["algorithm_value_sum"] = interval_intersection(windows, value_sums)
         items = {}
         for group, spans in groups.items():
             item = outside_device(spans, service, alignment)

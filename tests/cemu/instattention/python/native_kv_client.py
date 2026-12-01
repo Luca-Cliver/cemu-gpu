@@ -1,5 +1,6 @@
 import argparse
 import ctypes
+import json
 import os
 import secrets
 import stat
@@ -16,6 +17,7 @@ REGISTER, INFO, WRITE, READ = 0xC1, 0xC2, 0xC5, 0xC6
 BUFFER_REGISTER, BUFFER_STATUS, BUFFER_DRAIN = 0xC9, 0xCA, 0xCC
 BUFFER_APPEND, BUFFER_READ = 0xCD, 0xCE
 BUFFER_APPEND_BATCH = 0xD1
+RELEASE_EXPERIMENT = 0xD4
 APPEND_MAX_BYTES = 128 * 1024
 
 
@@ -65,7 +67,7 @@ class LinuxTransport:
         command = Passthrough(opcode=opcode, nsid=namespace,
                               addr=ctypes.addressof(data), data_len=size,
                               timeout_ms=10000)
-        if opcode in (0, BUFFER_DRAIN):
+        if opcode in (0, BUFFER_DRAIN, RELEASE_EXPERIMENT):
             command.addr = command.data_len = 0
         for number, value in enumerate(fields, 10):
             setattr(command, f"cdw{number}", value)
@@ -116,25 +118,41 @@ def checked(transport, opcode, fields, payload=None, rejected=False):
     return data
 
 
-def inspect(transport):
+def inspect(transport, *, require_release=False):
     data = checked(transport, INFO, (VERSION, 0, 0, 0, 0, 0))
     magic, version, controller, namespace, page = struct.unpack_from("<5I", data)
     if (magic, version, page) != (MAGIC, VERSION, PAGE_BYTES):
         raise RuntimeError(f"not a native KV v1 test controller: header={data[:20].hex()}; refusing writes")
+    if require_release and not struct.unpack_from("<Q", data, 128)[0] & 1:
+        raise RuntimeError("VM reuse requires updated Host QEMU; relaunch once before running inference")
     return controller, namespace, struct.unpack_from("<4Q", data, 40)
 
 
 def require_fresh_namespace(transport):
-    controller, namespace, counters = inspect(transport)
+    controller, namespace, counters = inspect(transport, require_release=os.getenv("CEMU_KV_REUSE_VM") == "1")
     if any(counters):
         names = ("reserved_pages", "written_pages", "failed_pages", "claimed_blocks")
         details = ", ".join(f"{name}={value}" for name, value in zip(names, counters))
         raise RuntimeError(
             f"Native KV namespace is not fresh: controller={controller}, ns={namespace}, {details}. "
-            "Shut down the Guest and relaunch Host QEMU for each comparison run; "
+            "Release the last successfully drained experiment or relaunch Host QEMU; "
             "deleting FDM files or restarting the Python worker does not reclaim NVM mappings."
         )
     return controller, namespace
+
+
+def release_experiment(transport, stats):
+    if stats["sealed"] != 1 or any(stats[name] for name in (
+            "failed", "staged_pages", "inflight_blocks", "pending_ready_ns")):
+        raise ValueError("refusing release without successful terminal drain")
+    session, generation = stats["session_id"], stats["generation"]
+    if not all(0 < value < 2**64 for value in (session, generation)):
+        raise ValueError("invalid FDM experiment identity")
+    fields = (VERSION, session & 0xffffffff, session >> 32,
+              generation & 0xffffffff, generation >> 32, 0)
+    inspect(transport, require_release=True)
+    checked(transport, RELEASE_EXPERIMENT, fields)
+    require_fresh_namespace(transport)
 
 
 def run_contract(transport):
@@ -257,11 +275,19 @@ def run_buffer_contract(transport):
 def main():
     parser = argparse.ArgumentParser(description="Destructive only to a fresh native KV test namespace; never format it")
     parser.add_argument("--device", required=True)
-    parser.add_argument("--buffer-test", action="store_true")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--buffer-test", action="store_true")
+    actions.add_argument("--release-experiment", type=argparse.FileType("r"), metavar="RESULT_JSON")
     args = parser.parse_args()
     transport = LinuxTransport(args.device)
     try:
-        if args.buffer_test:
+        if args.release_experiment:
+            with args.release_experiment as source:
+                result = json.load(source)
+            stats = result["statistics"] if "statistics" in result else result["drain"][0]["statistics"]
+            release_experiment(transport, stats)
+            print(f"Released FDM experiment {stats['session_id']}; native namespace verified fresh.")
+        elif args.buffer_test:
             run_buffer_contract(transport)
         else:
             run_contract(transport)

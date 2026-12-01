@@ -123,6 +123,8 @@ typedef struct ComputeNamespace {
     uint16_t sparf_group_rsid;
     struct rte_ring *sparf_autonomous_queue;
     QemuSemaphore sparf_autonomous_wakeup;
+    GAsyncQueue *sparf_begin_queue;
+    QemuThread sparf_begin_thread;
     unsigned int sparf_writeback_active;
     struct rte_ring *sparf_writeback_queue;
     QemuSemaphore sparf_writeback_wakeup;

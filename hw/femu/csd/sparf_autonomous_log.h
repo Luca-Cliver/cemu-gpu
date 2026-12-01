@@ -94,7 +94,7 @@ static void sparf_auto_json_stamp(GString *line, const char *name, SparfTraceSta
 }
 
 static GString *sparf_auto_json(const SparfAutonomousTrace *trace,
-                               const struct cemu_sparf_workflow_header *header,
+                               uint32_t layer, uint32_t tokens,
                                int controller, unsigned program, bool begin, uint64_t result)
 {
     static const char *read_names[] = { "channel_k", "token_k", "token_v" };
@@ -106,7 +106,7 @@ static GString *sparf_auto_json(const SparfAutonomousTrace *trace,
         "\"layer\":%u,\"tokens\":%u,\"host_clock\":\"host_monotonic_ns\","
         "\"virtual_clock\":\"qemu_virtual_ns\"",
         begin ? "begin" : "complete", (int)getpid(), (unsigned long long)sparf_auto_session,
-        (unsigned long long)trace->request, controller, program, header->layer, header->valid_tokens);
+        (unsigned long long)trace->request, controller, program, layer, tokens);
     sparf_auto_json_stamp(line, "admitted", trace->admitted);
     g_string_append_printf(line, ",\"engines\":%u,\"compute_units\":%u",
                            trace->engines, trace->compute_units);
@@ -115,6 +115,16 @@ static GString *sparf_auto_json(const SparfAutonomousTrace *trace,
     if (!begin) {
         g_string_append_printf(line, ",\"engine\":%d", trace->engine);
         g_string_append_printf(line, ",\"success\":%s", result == UINT64_MAX ? "false" : "true");
+        g_string_append_printf(line, ",\"waited_q\":%s,\"waited_kv\":%s,\"kv_wait_virtual_ns\":%llu,"
+                               "\"kv_lock_virtual_ns\":%llu,\"kv_lock_aggregate_ns\":%llu,"
+                               "\"kv_lock_writeback_ns\":%llu,\"kv_prefix_to_ready_ns\":%llu",
+                               trace->waited_q ? "true" : "false",
+                               trace->kv.waited_prefix ? "true" : "false",
+                               (unsigned long long)trace->kv.wait_ns,
+                               (unsigned long long)trace->kv.lock_ns,
+                               (unsigned long long)trace->kv.aggregate_ns,
+                               (unsigned long long)trace->kv.writeback_ns,
+                               (unsigned long long)trace->kv.prefix_ns);
         sparf_auto_json_stamp(line, "started", trace->started);
         sparf_auto_json_stamp(line, "ready", trace->ready);
         g_string_append(line, ",\"reads\":[");
@@ -156,12 +166,11 @@ static GString *sparf_auto_json(const SparfAutonomousTrace *trace,
 }
 
 static void sparf_auto_log(SparfAutonomousTrace *trace,
-                           const struct cemu_sparf_workflow_header *header,
+                           uint32_t layer, uint32_t tokens,
                            int controller, unsigned program, bool begin, uint64_t result)
 {
     pthread_mutex_lock(&sparf_auto_log_lock);
-    if (begin) trace->request = ++sparf_auto_sequence;
-    GString *line = sparf_auto_json(trace, header, controller, program, begin, result);
+    GString *line = sparf_auto_json(trace, layer, tokens, controller, program, begin, result);
     size_t offset = 0;
     while (offset < line->len) {
         ssize_t written = write(sparf_auto_log_fd(), line->str + offset, line->len - offset);
@@ -174,6 +183,60 @@ static void sparf_auto_log(SparfAutonomousTrace *trace,
     }
     g_string_free(line, TRUE);
     pthread_mutex_unlock(&sparf_auto_log_lock);
+}
+
+typedef struct SparfPendingBegin {
+    SparfAutonomousTrace *trace;
+    uint32_t layer, tokens;
+    int controller;
+    unsigned program;
+    QemuSemaphore written;
+} SparfPendingBegin;
+
+static void *sparf_begin_writer(void *opaque)
+{
+    GAsyncQueue *queue = opaque;
+    for (;;) {
+        gpointer item = g_async_queue_pop(queue);
+        if (item == queue) {
+            return NULL;
+        }
+        SparfPendingBegin *begin = item;
+        sparf_auto_log(begin->trace, begin->layer, begin->tokens, begin->controller,
+                       begin->program, true, 0);
+        qemu_sem_post(&begin->written);
+    }
+}
+
+static void sparf_log_begin(GAsyncQueue *queue, SparfAutonomousTrace *trace,
+                            uint32_t layer, uint32_t tokens, int controller, unsigned program)
+{
+    trace->request = qatomic_inc_fetch(&sparf_auto_sequence);
+    if (!queue) {
+        sparf_auto_log(trace, layer, tokens, controller, program, true, 0);
+        return;
+    }
+    SparfPendingBegin *begin = g_new(SparfPendingBegin, 1);
+    begin->trace = trace;
+    begin->layer = layer;
+    begin->tokens = tokens;
+    begin->controller = controller;
+    begin->program = program;
+    qemu_sem_init(&begin->written, 0);
+    trace->pending_begin = begin;
+    g_async_queue_push(queue, begin);
+}
+
+static void sparf_finish_begin(SparfAutonomousTrace *trace)
+{
+    SparfPendingBegin *begin = trace->pending_begin;
+    if (begin) {
+        /* 只在计算结束后等待；保证同一请求的 begin 先写完，再写 complete 和释放 trace。 */
+        qemu_sem_wait(&begin->written);
+        qemu_sem_destroy(&begin->written);
+        g_free(begin);
+        trace->pending_begin = NULL;
+    }
 }
 
 #endif

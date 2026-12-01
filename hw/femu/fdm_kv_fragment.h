@@ -6,6 +6,8 @@
 
 #define CEMU_FDM_KV_FRAGMENT_MAGIC 0x31464b46U
 #define CEMU_FDM_KV_FRAGMENT_VERSION 1U
+#define CEMU_FDM_KV_FRAGMENT_ROWS_VERSION 2U
+#define CEMU_FDM_KV_DECODE_MAX_ROWS 52U
 #define CEMU_FDM_KV_FRAGMENT_HEADER_BYTES 512U
 
 /* 小端线缆头；不携带包 ID、描述 DMA 地址或设备槽号。 */
@@ -26,6 +28,8 @@ typedef struct FDMKV_Fragment {
     uint64_t token_first;
     uint32_t batch, layer, head_first, head_count;
     uint32_t token_count, batch_count, head_dim, element_bytes;
+    /* 可选小端 (slot, token_first) 表，借用当前片段头，与 input 同寿命。 */
+    const uint8_t *decode_rows;
 } FDMKV_Fragment;
 
 typedef struct FDMKV_FragmentRange {

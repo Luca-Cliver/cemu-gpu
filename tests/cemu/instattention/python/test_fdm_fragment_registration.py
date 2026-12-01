@@ -18,9 +18,8 @@ class FdmFragmentRegistrationTest(unittest.TestCase):
         fields = ("rsid", "pind", "bytes", "addr", "write_bytes", "max_inflight", "reserved")
         expressions = ["sizeof(struct ioctl_fdm_kv_bind_fragment)"]
         expressions += [f"offsetof(struct ioctl_fdm_kv_bind_fragment, {field})" for field in fields]
-        expressions += ["IOCTL_CEMU_BIND_FDM_KV_FRAGMENT", "sizeof(struct ioctl_fdm_kv_bind)",
-                        "IOCTL_CEMU_BIND_FDM_KV"]
-        expected = [32, 0, 2, 4, 8, 16, 24, 28, 0x40204309, 16, 0x40104308]
+        expressions += ["IOCTL_CEMU_BIND_FDM_KV_FRAGMENT"]
+        expected = [32, 0, 2, 4, 8, 16, 24, 28, 0x40204309]
         with tempfile.TemporaryDirectory(prefix="fdm-fragment-registration-") as directory:
             directory = Path(directory)
             source = directory / "layout.c"
@@ -43,7 +42,7 @@ _Static_assert(sizeof(FDMKV_BindFragmentParams_t) == 120, "device bytes");
 _Static_assert(offsetof(FDMKV_BindFragmentParams_t, completion_policy) == 88, "policy");
 _Static_assert(offsetof(FDMKV_BindFragmentParams_t, max_pending_commands) == 92, "commands");
 _Static_assert(offsetof(FDMKV_BindFragmentParams_t, window_tokens) == 96, "window");
-_Static_assert(offsetof(FDMKV_BindFragmentParams_t, reserved) == 104, "reserved");
+_Static_assert(offsetof(FDMKV_BindFragmentParams_t, bank_write_bytes) == 104, "sync bank");
 _Static_assert(CEMU_FDM_KV_BIND_FRAGMENT_VERSION == 4, "version");
 _Static_assert(CEMU_FDM_KV_TRANSFER_FRAGMENT_PROTOCOL == 3, "protocol");
 int main(void) {{ return 0; }}
@@ -59,7 +58,7 @@ int main(void) {{ return 0; }}
         text = source.read_text()
         wire = text[text.index("struct cemu_kv_bind_wire {"):
                     text.index("static struct cemu_pinned_mrs *find_mrs")]
-        binding = text[text.index("static int cemu_kv_bind_input("):
+        binding = text[text.index("int cemu_kv_bind_fragment("):
                        text.index("int cemu_kv_delete_mrs(")]
         with tempfile.TemporaryDirectory(prefix="fdm-fragment-bind-") as directory:
             directory = Path(directory)

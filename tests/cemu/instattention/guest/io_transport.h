@@ -13,6 +13,8 @@
 
 namespace cemu::instattention {
 
+constexpr unsigned kUringDepth = 64;
+
 struct NvmeCompletion {
     int status;
     std::uint64_t result;
@@ -48,16 +50,18 @@ private:
 
 // prefix_bytes 只调整源布局，不启用片段协议；默认为旧路径的页对齐提交地址。
 UringWriteRequest uring_submit_write(int descriptor, const void *data, std::size_t size,
-                                    std::uint64_t offset, std::size_t prefix_bytes = 0);
+                                    std::uint64_t offset, std::size_t prefix_bytes = 0,
+                                    std::shared_ptr<void> source_owner = {});
 
 class UringWriteQueue {
 public:
+    UringWriteQueue();
     UringWriteQueue(std::size_t max_requests, std::size_t max_bytes);
     ~UringWriteQueue();
     UringWriteQueue(const UringWriteQueue &) = delete;
     UringWriteQueue &operator=(const UringWriteQueue &) = delete;
     void submit(int descriptor, const void *data, std::size_t size, std::uint64_t offset,
-                std::size_t prefix_bytes = 0);
+                std::size_t prefix_bytes = 0, std::shared_ptr<void> source_owner = {});
     void reap();
     void drain();
 

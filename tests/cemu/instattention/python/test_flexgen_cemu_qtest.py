@@ -23,10 +23,6 @@ from test_flexgen_framework import checkpoint, reference
 
 
 class FlexGenCemuQtest(unittest.TestCase):
-    def test_flexgen_fdm_async_microbatches(self):
-        with patch.dict(os.environ, CEMU_FDM_ASYNC_AGGREGATE="1"):
-            self.test_flexgen_fdm_half_precision()
-
     def test_flexgen_fdm_pipeline(self):
         self.run_pipeline(harness_module.FdmCsdPipelineTest)
 
@@ -140,7 +136,7 @@ class FlexGenCemuQtest(unittest.TestCase):
             stats = store.statistics()
             if harness_type is harness_module.FdmCsdPipelineTest:
                 self.assertEqual(stats["client_append_commands"], 8 * microbatches)
-                self.assertEqual(stats["append_commands"], 8 * microbatches)
+                self.assertGreater(stats["device_fragment_commands"], stats["client_append_commands"])
             self.assertEqual(stats["accepted_stream0"], prompt_length + 3)
             self.assertEqual(stats["sealed"], 1)
             self.assertEqual(stats["failed"], 0)

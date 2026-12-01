@@ -129,6 +129,7 @@ static void native_execute(NvmeNamespace *ns, NvmeRequest *req)
         stq_le_p(buffer + 104, append_limit);
         stq_le_p(buffer + 112, nns->params->pgs_per_blk);
         stq_le_p(buffer + 120, 2); /* Direct page assembly + block writeback. */
+        stq_le_p(buffer + 128, 1); /* Supports RELEASE_EXPERIMENT. */
         status = CEMU_KV_OK;
         break;
     }
@@ -401,6 +402,41 @@ int bb_native_submit(NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
 {
     NvmNamespace *nns = nvm_ns(ns);
 
+    if (cmd->opcode == CEMU_NATIVE_KV_RELEASE_EXPERIMENT) {
+        const CemuKvIdentity *owner = &nns->finished_experiment;
+        uint64_t session = le32_to_cpu(cmd->cdw11) | ((uint64_t)le32_to_cpu(cmd->cdw12) << 32);
+        uint64_t generation = le32_to_cpu(cmd->cdw13) | ((uint64_t)le32_to_cpu(cmd->cdw14) << 32);
+        req->status = NVME_INVALID_FIELD | NVME_DNR;
+        req->cqe.n.result = 0;
+        if (le32_to_cpu(cmd->cdw10) != CEMU_NATIVE_KV_VERSION || cmd->cdw15 ||
+            cmd->fuse || cmd->res1 || cmd->psdt || cmd->res2 || cmd->mptr ||
+            cmd->dptr.prp1 || cmd->dptr.prp2 || !session || !generation) {
+            return 1;
+        }
+        /* poller 持 native_lock；唯一在途的命令必须是本次回收。 */
+        req->status = NVME_CMD_SEQ_ERROR | NVME_DNR;
+        if (ns->ctrl->native_inflight != 1 || ns->ctrl->fdm_kv_bindings ||
+            nns->native_tail || nns->fdm_kvbuffer_initialized ||
+            owner->task != session || owner->generation != generation) {
+            return 1;
+        }
+        g_mutex_lock(&nns->native_io_lock);
+        if (nns->native_deadline <= clock_ns()) {
+            req->status = native_status(cemu_kv_io_release_experiment(nns->native_io, owner));
+            if (req->status == NVME_SUCCESS) {
+                for (int ch = 0; ch < nns->params->nchs; ch++) {
+                    nns->ch[ch].next_ch_avail_time = 0;
+                    for (int lun = 0; lun < nns->params->luns_per_ch; lun++) {
+                        nns->ch[ch].lun[lun].next_lun_avail_time = 0;
+                    }
+                }
+                nns->native_deadline = 0;
+                nns->finished_experiment = (CemuKvIdentity){0};
+            }
+        }
+        g_mutex_unlock(&nns->native_io_lock);
+        return 1;
+    }
     if (nns->fdm_kvbuffer_initialized && cmd->opcode != CEMU_NATIVE_KV_INFO) {
         req->status = NVME_CMD_SEQ_ERROR | NVME_DNR;
         return 1;
@@ -417,6 +453,10 @@ int bb_native_submit(NvmeNamespace *ns, NvmeCmd *cmd, NvmeRequest *req)
     case CEMU_NATIVE_KV_BUFFER_STATUS:
     case CEMU_NATIVE_KV_BUFFER_DRAIN:
     case NVME_CMD_FLUSH:
+        if (cmd->opcode == CEMU_NATIVE_KV_REGISTER || cmd->opcode == CEMU_NATIVE_KV_WRITE ||
+            cmd->opcode == CEMU_NATIVE_KV_BUFFER_REGISTER) {
+            nns->finished_experiment = (CemuKvIdentity){0};
+        }
         if (femu_ring_enqueue(nns->to_ftl[1], (void *)&req, 1) == 1) {
             return 0;
         }

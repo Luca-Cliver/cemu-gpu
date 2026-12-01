@@ -203,6 +203,7 @@ typedef struct NvmNamespace {
     bool native_started;
     /*native buffer路径*/
     uint64_t native_deadline;
+    CemuKvIdentity finished_experiment;
     uint8_t *native_buffer;
     NativeKvBuffer *native_tail;
 

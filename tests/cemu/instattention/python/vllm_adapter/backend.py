@@ -1,7 +1,9 @@
 """Dense GPU prefill; device-owned KV and autonomous SparF decode."""
 
 from dataclasses import dataclass
+import os
 import re
+import time
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -11,7 +13,9 @@ from vllm.v1.attention.backend import (
 )
 
 from .worker import runtime
+from .model_config import SUPPORTED_HEAD_SIZES
 from .profiling import batch_phase
+from .prefill_pack import PrefillPacketPacker
 from phase_profiler import profile_scope, profile_tensor_scope, stack_profiler, profile_request
 
 
@@ -34,7 +38,7 @@ class CemuAttentionBackend(AttentionBackend):
 
     @classmethod
     def get_supported_head_sizes(cls):
-        return [128]
+        return list(SUPPORTED_HEAD_SIZES)
 
     @classmethod
     def supports_kv_connector(cls):
@@ -78,8 +82,11 @@ class Staging:
     """Reusable pinned buffers shared across sequential layers in one worker."""
 
     def __init__(self, tokens, requests, kv_heads, query_heads, dim):
-        self.keys = torch.empty((tokens, kv_heads, dim), dtype=torch.float16, pin_memory=True)
-        self.values = torch.empty_like(self.keys, pin_memory=True)
+        self.kv_shape = (kv_heads, dim)
+        self.keys = None
+        if tokens:
+            self.ensure_kv(tokens)
+        self.gpu_packer = None
         self.queries = torch.empty((requests, query_heads, dim), dtype=torch.float16, pin_memory=True)
         # Page alignment lets C++ pread directly into this pinned buffer. Keep
         # the backing storage alive through the tensor view and its NumPy view.
@@ -88,11 +95,16 @@ class Staging:
         offset = -storage.data_ptr() % 4096
         self.results = storage[offset:offset + result_bytes].view(torch.float16).view(
             requests, query_heads, dim)
-        self.key_array, self.value_array = self.keys.numpy(), self.values.numpy()
         self.query_array, self.result_array = self.queries.numpy(), self.results.numpy()
         self.ready = torch.cuda.Event()
         self.reusable = torch.cuda.Event()
         self.pending = False
+
+    def ensure_kv(self, tokens):
+        if self.keys is None or len(self.keys) < tokens:
+            self.keys = torch.empty((tokens, *self.kv_shape), dtype=torch.float16, pin_memory=True)
+            self.values = torch.empty_like(self.keys, pin_memory=True)
+            self.key_array, self.value_array = self.keys.numpy(), self.values.numpy()
 
     def wait(self):
         if self.pending:
@@ -112,6 +124,8 @@ class CemuAttentionImpl(AttentionImpl):
         self.num_heads, self.head_size, self.scale = num_heads, head_size, scale
         self.num_kv_heads = num_kv_heads or num_heads
         self.kv_cache_dtype = kv_cache_dtype
+        self.delivery_event = (torch.cuda.Event()
+                               if os.getenv("CEMU_VLLM_SYNC_DELIVERY") == "1" else None)
         r = runtime()
         s = r.session
         if (num_heads, self.num_kv_heads, head_size, scale) != (
@@ -152,49 +166,90 @@ class CemuAttentionImpl(AttentionImpl):
             raise ValueError("CEMU requires FP16 Q and unfused K/V inputs")
         if not query.is_cuda:
             raise ValueError("vLLM CEMU prefill requires a Guest CUDA GPU")
+        if self.delivery_event is not None:
+            if detailed is None or not detailed.interval_path:
+                raise RuntimeError("sync delivery measurement requires request intervals")
+            self.delivery_event.record(torch.cuda.current_stream(query.device))
+            self.delivery_event.synchronize()
+            observed = time.perf_counter_ns()
+            detailed.trace_interval(phase + ".kv_ready_observed", observed, observed)
         if r.staging is None:
-            # Grow once to configured maxima, never allocate per layer/token.
             with profile_scope(profiler, "staging.allocate_wall"):
-                r.staging = Staging(r.max_batch_tokens, r.max_requests,
+                staging_tokens = 0 if r.session.pack_mode == "gpu_prefill" else r.max_batch_tokens
+                r.staging = Staging(staging_tokens, r.max_requests,
                                     self.num_kv_heads, self.num_heads, self.head_size)
         stage = r.staging
         decodes = [w for w in work if not w.prefill]
+        gpu_prefill = r.session.pack_mode == "gpu_prefill" and not decodes
+        if gpu_prefill and stage.gpu_packer is None:
+            with profile_scope(profiler, "session.open_wall"):
+                r.session.open()
+            stage.gpu_packer = PrefillPacketPacker(r.max_requests + r.session.store.client_queue_depth)
         with profile_scope(profiler, phase + ".staging_reuse_wait_wall"):
             stage.wait()
-        with profile_scope(profiler, phase + ".d2h_enqueue_wall"), \
-                profile_tensor_scope(detailed, phase + ".d2h", query.device):
-            stage.keys[:n].copy_(key[:n], non_blocking=True)
-            stage.values[:n].copy_(value[:n], non_blocking=True)
-            if len(decodes) == len(work):
-                stage.queries[:len(decodes)].copy_(query[:n], non_blocking=True)
-            else:
-                for i, w in enumerate(decodes):
-                    stage.queries[i].copy_(query[w.offset], non_blocking=True)
-            stage.ready.record()
-        for w in work:
-            if w.prefill:
-                sl = slice(w.offset, w.offset + w.count)
-                # Require Flash SDPA: no accidental quadratic math fallback.
-                with profile_tensor_scope(detailed, "prefill.dense_attention", query.device), \
-                        sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-                    result = scaled_dot_product_attention(
-                        query[sl].transpose(0, 1)[None],
-                        key[sl].transpose(0, 1)[None], value[sl].transpose(0, 1)[None],
-                        is_causal=True, scale=self.scale,
-                        enable_gqa=self.num_heads != self.num_kv_heads)
-                output[sl].copy_(result[0].transpose(0, 1))
+        packets = None
+        if gpu_prefill:
+            with profile_scope(profiler, "prefill.pack_and_d2h_enqueue_wall"):
+                packets = stage.gpu_packer.enqueue(work, key, value, detailed)
+        else:
+            stage.ensure_kv(n)
+            with profile_scope(profiler, phase + ".d2h_enqueue_wall"), \
+                    profile_tensor_scope(detailed, phase + ".d2h", query.device):
+                stage.keys[:n].copy_(key[:n], non_blocking=True)
+                stage.values[:n].copy_(value[:n], non_blocking=True)
+                if len(decodes) == len(work):
+                    stage.queries[:len(decodes)].copy_(query[:n], non_blocking=True)
+                else:
+                    for i, w in enumerate(decodes):
+                        stage.queries[i].copy_(query[w.offset], non_blocking=True)
+                stage.ready.record()
+        try:
+            if packets is not None:
+                stage.ready.record()
+            for w in work:
+                if w.prefill:
+                    sl = slice(w.offset, w.offset + w.count)
+                    # Require Flash SDPA: no accidental quadratic math fallback.
+                    with profile_tensor_scope(detailed, "prefill.dense_attention", query.device), \
+                            sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                        result = scaled_dot_product_attention(
+                            query[sl].transpose(0, 1)[None],
+                            key[sl].transpose(0, 1)[None], value[sl].transpose(0, 1)[None],
+                            is_causal=True, scale=self.scale,
+                            enable_gqa=self.num_heads != self.num_kv_heads)
+                    output[sl].copy_(result[0].transpose(0, 1))
+        except BaseException:
+            if packets is not None:
+                torch.cuda.current_stream(key.device).synchronize()
+            raise
         with profile_scope(profiler, phase + ".d2h_wait_wall"):
             stage.ready.synchronize()  # Existing D2H wait, not an extra profiling sync.
-        keys, values, queries = stage.key_array, stage.value_array, stage.query_array
         layer_id = r.layer_ids[layer.layer_name]
         try:
-            # Accept all writes before readers, avoiding append/read lock ping-pong.
-            for w in work:
-                sl = slice(w.offset, w.offset + w.count)
-                r.session.append(w, layer_id, keys[sl], values[sl])
+            # 纯 Prefill 先提交整层，每条序列保留自己的 V 视图，不复制数据。
+            pending_values = [] if not decodes else None
+            append = r.session.submit_append if not decodes else r.session.append
+            with profile_scope(profiler if not decodes else None, "prefill.layer_append_span_wall"):
+                if r.session.group_decode(work):
+                    r.session.append_decode_layer(work, layer_id, stage.key_array[:n], stage.value_array[:n])
+                else:
+                    for index, w in enumerate(work):
+                        if packets is not None:
+                            packet, host = packets[index]
+                            keys, values = host.transpose(0, 2, 1, 3)
+                            append(w, layer_id, keys, values, prepared=packet)
+                        else:
+                            sl = slice(w.offset, w.offset + w.count)
+                            values = stage.value_array[sl]
+                            append(w, layer_id, stage.key_array[sl], values)
+                        if pending_values is not None:
+                            pending_values.append(values)
+            if pending_values is not None:
+                for item, values in zip(work, pending_values):
+                    r.session.update_value_sum(item, layer_id, values)
             result_array = stage.result_array
             if decodes:
-                r.session.decode_batch(decodes, layer_id, queries[:len(decodes)],
+                r.session.decode_batch(decodes, layer_id, stage.query_array[:len(decodes)],
                                        output=result_array[:len(decodes)])
         except BaseException as error:
             r.session.failure = error

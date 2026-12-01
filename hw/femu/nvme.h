@@ -911,10 +911,7 @@ typedef struct NvmeAsyncEvent {
 typedef struct NvmeRequest {
     void                    (*internal_complete)(struct NvmeRequest *, bool cancelled);
     void                    *internal_owner;
-    bool                    fdm_kv_pending;
-    uint64_t                fdm_ingress_transfer;
-    uint64_t                fdm_ingress_handle;
-    bool                    fdm_ingress_final;
+    uint64_t                fdm_trace_command_id;
     uint32_t                fdm_fragment_slot;
     bool                    fdm_fragment_received;
     bool                    fdm_fragment_consumed;
@@ -981,7 +978,6 @@ typedef struct DMAOff {
 
 typedef struct NvmeSQueue {
     struct FemuCtrl *ctrl;
-    uint64_t    fdm_input_wait_started;
     uint8_t     phys_contig;
     uint8_t     arb_burst;
     uint16_t    sqid;
@@ -1390,6 +1386,7 @@ typedef struct FemuCtrl {
     char*            nvm_backend_file;
     uint64_t         native_kv_buffer_budget;
     uint32_t         native_kv_page_limit;
+    bool             fdm_fragment_copy_only;
     char            *native_kv_placement;
     char            *ftl_mode;
     bool            native_kv;

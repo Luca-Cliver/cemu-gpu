@@ -44,6 +44,7 @@ def timing_report(profiler):
             "freeze": "HPET Guest time excludes functional freeze; never subtract Host functional time again",
             "cuda_stream": "separate GPU clock can include CEMU freezes; diagnostics only, excluded from main metrics and percentages",
             "software": "binding/buffer/packing/mean scopes measure caller wall, not pure CPU time; unmeasured residual is not software overhead",
+            "value_sum_wall": "SparF CPU computation, not IO; pure Prefill updates each sequence after all layer APPEND submissions",
             "cold_start": "first real prefill includes lazy CEMU registration and pinned buffer allocation",
         },
     }

@@ -75,6 +75,12 @@ class Session:
     def __init__(self, config, layers, query_heads, kv_heads, head_dim, scale,
                  *, store=None, device=None, profiler=None):
         self.config = config
+        self.decode_append = os.getenv("CEMU_VLLM_DECODE_APPEND", "sequence")
+        if self.decode_append not in ("sequence", "layer"):
+            raise ValueError("CEMU_VLLM_DECODE_APPEND must be sequence or layer")
+        self.pack_mode = os.getenv("CEMU_VLLM_KV_PACK", "direct")
+        if self.pack_mode not in ("direct", "legacy", "gpu_prefill"):
+            raise ValueError("CEMU_VLLM_KV_PACK must be direct, legacy or gpu_prefill")
         self.layers, self.query_heads = layers, query_heads
         self.kv_heads, self.head_dim, self.scale = kv_heads, head_dim, scale
         if min(layers, query_heads, kv_heads, head_dim) <= 0 or query_heads % kv_heads:
@@ -88,6 +94,12 @@ class Session:
         self._next_slot = 0
         self._counts = {}
         self._sums = {}
+        batch_mean = os.getenv("CEMU_VLLM_BATCH_MEAN", "0")
+        if batch_mean not in ("0", "1"):
+            raise ValueError("CEMU_VLLM_BATCH_MEAN must be 0 or 1")
+        self._batch_mean = (batch_mean == "1" and self.decode_append == "layer" and
+                            (config.fixed_batch_size or 0) > 1)
+        self._layer_sums = {}
         self._means = np.empty((config.request_capacity, kv_heads, head_dim), dtype=np.float16)
         self.closed = False
         self.failure = None
@@ -106,6 +118,8 @@ class Session:
                 for layer in range(self.layers):
                     self._counts.pop((slot, layer), None)
                     self._sums.pop((slot, layer), None)
+        if not self._requests:
+            self._layer_sums.clear()
 
     def plan(self, request_ids, starts, prompts, counts):
         self.check_ready()
@@ -146,6 +160,7 @@ class Session:
 
     def profile_context(self, work, layer):
         return dict(framework="vllm", id=f"vllm:{self.step}:{layer}", step=self.step,
+                    grouped_decode=self.group_decode(work),
                     layer=layer, read_trace=self.config.read_trace,
                     rows=[dict(request_id=item.request_id, slot=item.slot, start=item.start,
                                count=item.count, prefill=item.prefill) for item in work])
@@ -177,8 +192,8 @@ class Session:
                 control_path=c.control_path, namespace_path=c.namespace_path,
                 aggregate_program=c.aggregate_program, batch_pages=c.batch_pages,
                 profiler=self.profiler,
-                input_slots=2 if (os.getenv("CEMU_FDM_KV_PROTOCOL", "legacy") == "fragment" or
-                                  os.getenv("CEMU_FDM_IO_MODE", "sync") == "async") else 0))
+                input_slots=2, direct_pack=self.pack_mode != "legacy",
+                gpu_prefill_pack=self.pack_mode == "gpu_prefill", full_head_appends=True))
             self._fdm_files = tuple(Path(region.path) for region in self.store.ranges)
             layout = SparfKvCacheLayout(KvLayoutConfig(
                 self.layers, c.max_tokens, c.request_capacity, self.kv_heads, self.head_dim, np.float16))
@@ -199,7 +214,59 @@ class Session:
     def stream_base(self, work):
         return work.slot * self.layers * self.kv_heads
 
-    def append(self, work, layer, keys, values):
+    def append(self, work, layer, keys, values, *, prepared=None):
+        self.submit_append(work, layer, keys, values, prepared=prepared)
+        self.update_value_sum(work, layer, values)
+
+    def group_decode(self, work):
+        return (self.decode_append == "layer" and len(work) > 1 and
+                all(not item.prefill for item in work) and self.store is not None and
+                len(work) <= self.store.decode_row_capacity)
+
+    def append_decode_layer(self, work, layer, keys, values):
+        self.check_ready()
+        count = len(work)
+        shape = (count, self.kv_heads, self.head_dim)
+        if (not 0 <= layer < self.layers or keys.shape != shape or values.shape != shape or
+                keys.dtype != np.float16 or values.dtype != np.float16):
+            raise ValueError("invalid Decode layer geometry")
+        rows = []
+        for index, item in enumerate(work):
+            if (item.prefill or item.count != 1 or item.offset != index or
+                    self._requests.get(item.request_id) != item.slot or
+                    self._counts.get((item.slot, layer)) != item.start):
+                raise ValueError("invalid Decode row identity or prefix")
+            rows.append((item.slot, item.start))
+        stream = self.stream_base(work[0]) + layer * self.kv_heads
+        packed_shape = (1, count * self.kv_heads, self.head_dim)
+        with profile_scope(self.profiler, "decode.append_wall"):
+            self.store.append_batch(stream, work[0].start, keys.reshape(packed_shape),
+                                    values.reshape(packed_shape), decode_rows=rows)
+        totals = self._ordered_sums(work, layer)
+        if totals is None:
+            for index, item in enumerate(work):
+                self.update_value_sum(item, layer, values[index:index + 1])
+        else:
+            try:
+                with profile_scope(self.profiler, "decode.value_sum_wall"):
+                    np.add(totals, values, out=totals)
+                for item in work:
+                    self._counts[item.slot, layer] = item.end
+            except BaseException as error:
+                self.failure = error
+                raise
+
+    def _ordered_sums(self, work, layer):
+        slab = self._layer_sums.get(layer)
+        if slab is None or len(work) != self.config.fixed_batch_size:
+            return None
+        first = work[0].slot
+        if any(item.slot != first + index for index, item in enumerate(work)):
+            return None
+        # 基本切片共享原数组；重排的批次走逐行路径，不做 gather 或 stack。
+        return slab[first:first + len(work)]
+
+    def submit_append(self, work, layer, keys, values, *, prepared=None):
         self.check_ready()
         if self._requests.get(work.request_id) != work.slot:
             raise ValueError("stale CEMU request identity")
@@ -217,11 +284,29 @@ class Session:
                 with profile_scope(self.profiler, "session.open_wall"):
                     self.open()
             with profile_scope(self.profiler, phase + ".append_wall"):
-                self.store.append_batch(self.stream_base(work) + layer * self.kv_heads,
-                                        work.start, keys, values)
+                stream = self.stream_base(work) + layer * self.kv_heads
+                if prepared is None:
+                    self.store.append_batch(stream, work.start, keys, values)
+                else:
+                    self.store.append_batch(stream, work.start, keys, values, prepared=prepared)
+        except BaseException as error:
+            self.failure = error
+            raise
+
+    def update_value_sum(self, work, layer, values):
+        phase = "prefill" if work.prefill else "decode"
+        identity = (work.slot, layer)
+        try:
             with profile_scope(self.profiler, phase + ".value_sum_wall"):
                 if identity not in self._sums:
-                    self._sums[identity] = values.sum(axis=0, dtype=np.float64)
+                    if self._batch_mean:
+                        if layer not in self._layer_sums:
+                            self._layer_sums[layer] = np.empty(self._means.shape, dtype=np.float64)
+                        total = self._layer_sums[layer][work.slot]
+                        values.sum(axis=0, dtype=np.float64, out=total)
+                        self._sums[identity] = total
+                    else:
+                        self._sums[identity] = values.sum(axis=0, dtype=np.float64)
                 else:
                     total = self._sums[identity]
                     increment = values[0] if work.count == 1 else values.sum(axis=0, dtype=np.float64)
@@ -239,14 +324,20 @@ class Session:
         with profile_scope(self.profiler, "decode.mean_and_rows_wall"):
             means = self._means[:len(work)]
             rows = []
+            totals = self._ordered_sums(work, layer)
+            if totals is not None and any(item.end != work[0].end for item in work):
+                totals = None
             for i, w in enumerate(work):
                 identity = (w.slot, layer)
                 if (w.prefill or self._requests.get(w.request_id) != w.slot or
                         self._counts.get(identity) != w.end):
                     raise ValueError("decode requires accepted current KV and live request identity")
-                np.divide(self._sums[identity], w.end, out=means[i], casting="unsafe")
+                if totals is None:
+                    np.divide(self._sums[identity], w.end, out=means[i], casting="unsafe")
                 top_k = (w.end + self.config.compression_ratio - 1) // self.config.compression_ratio
                 rows.append((w.slot, w.end, top_k))
+            if totals is not None:
+                np.divide(totals, work[0].end, out=means, casting="unsafe")
         try:
             options = {} if output is None else {"output": output}
             with profile_scope(self.profiler, "decode.batch_wait_wall"):

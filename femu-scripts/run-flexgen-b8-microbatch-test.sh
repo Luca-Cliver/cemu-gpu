@@ -14,7 +14,7 @@ export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-1}
 export CEMU_CUDA_DEVICE=0
 export CEMU_CUDA_LIBRARY_PATH=${CEMU_CUDA_LIBRARY_PATH:-/home/lihan/cemu/nvidia-575-libs}
 export CEMU_NATIVE_TIMELINE=1 CEMU_SPARF_READ_DIAGNOSTICS=1
-export CEMU_NATIVE_IO_TRACE=1 CEMU_FDM_AGGREGATE_PROFILE=1
+export CEMU_NATIVE_IO_TRACE=1
 if [[ ${CEMU_NATIVE_DRY_RUN:-0} != 1 ]]; then
     if [[ $(id -u) != 0 ]]; then
         echo 'Run with sudo on the Host after shutting down the previous CEMU Guest.' >&2

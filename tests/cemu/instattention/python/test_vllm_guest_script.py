@@ -1,36 +1,75 @@
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 
 class VllmGuestScriptTest(unittest.TestCase):
-    def test_async_capacity_and_generated_config(self):
+    def test_raise_backing_queue_only_and_restore(self):
+        helper = Path(__file__).resolve().parents[4] / "femu-scripts/fdm-fragment-queue.sh"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for nsid in (1, 2):
+                namespace = root / f"nvme0c0n{nsid}"
+                queue = namespace / "queue"
+                queue.mkdir(parents=True)
+                (namespace / "nsid").write_text(str(nsid))
+                for name, value in (("max_sectors_kb", "1280"), ("max_hw_sectors_kb", "8192"),
+                                    ("max_segments", "127")):
+                    (queue / name).write_text(value)
+            limit = root / "nvme0c0n1/queue/max_sectors_kb"
+            settings = root / "settings"
+            for initial, target, exit_code in ((1280, 4100, 0), (1280, 4100, 23),
+                                               (8192, 4100, 0), (1280, 8193, 1)):
+                with self.subTest(initial=initial, target=target, exit_code=exit_code):
+                    limit.write_text(str(initial))
+                    settings.write_text("")
+                    result = subprocess.run(["bash", "-c", '''
+set -euo pipefail
+source "$1"
+fdm_raise_fragment_queue "$2" "$3" "$4"
+[[ $(<"$2/nvme0c0n2/queue/max_sectors_kb") == 1280 ]]
+exit "$5"
+''', "_", helper, root, str(target * 1024), settings, str(exit_code)],
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, exit_code, result.stderr)
+                    self.assertEqual(int(limit.read_text()), initial)
+                    if target <= 8192:
+                        self.assertIn(f"fdm_queue_effective_kib={max(initial, target)}\n",
+                                      settings.read_text())
+                    else:
+                        self.assertIn("hardware limit", result.stderr)
+
+    def test_fragment_capacity_and_generated_config(self):
         script = Path(__file__).resolve().parents[4] / "femu-scripts/vllm-opt-guest-test.sh"
         source = script.read_text()
+        settings = source.split("if (( $# > 1 ));", 1)[0]
         capacity = "export CEMU_VLLM_FDM_META_BYTES=" + source.split(
             "export CEMU_VLLM_FDM_META_BYTES=", 1)[1].split("mkdir -p /root/models", 1)[0]
-        configure = source.split('python - "$run" "$ADAPTER" <<\'PY\'\n', 1)[1].split("\nPY", 1)[0]
+        configure = source.split('python - "$run" "$ADAPTER" "$prompt_length" <<\'PY\'\n', 1)[1].split("\nPY", 1)[0]
         configure = configure[configure.index("config.update("):configure.index("load_runtime(Config(**config))")]
         for mode in ("sync", "async"):
             with self.subTest(mode=mode):
-                result = subprocess.run(["bash", "-c", "set -euo pipefail\n" + capacity +
+                environment = {name: value for name, value in os.environ.items()
+                               if not name.startswith("CEMU_")}
+                result = subprocess.run(["bash", "-c", settings + capacity +
                     '\nprintf "%s %s" "$CEMU_VLLM_FDM_META_BYTES" "$CEMU_VLLM_FDM_DATA_BYTES"'],
-                    env=dict(os.environ, CEMU_FDM_IO_MODE=mode), capture_output=True, text=True, check=True)
+                    env=dict(environment, CEMU_FDM_IO_MODE=mode), capture_output=True, text=True, check=True)
                 meta, data = map(int, result.stdout.split())
-                if mode == "sync":
-                    self.assertEqual((meta, data), (128 * 1024**2, 8 * 1024**3))
-                else:
-                    input_bytes = 512 + 2 * 40 * 1041 * 128 * 2
-                    self.assertEqual(meta, 256 * 1024**2)
-                    self.assertEqual(data, 12 * 1024**3 + (input_bytes + 4095) // 4096 * 4096)
-                    self.assertGreater(data - 2 * input_bytes, 2713600 * 4096)
-                    self.assertLess(meta + data + 256 * 1024**2, 16 * 1024**3)
-                context = dict(config={}, root=Path("/run"), settings=dict(program="/attention.so"), Path=Path)
-                with patch.dict(os.environ, CEMU_VLLM_FDM_META_BYTES=str(meta), CEMU_VLLM_FDM_DATA_BYTES=str(data)):
-                    exec(configure, dict(os=os), context)
-                self.assertEqual((context["config"]["meta_bytes"], context["config"]["data_bytes"]), (meta, data))
+                slot_bytes = 1310720
+                self.assertEqual(meta, 256 * 1024**2)
+                self.assertEqual(data, 12 * 1024**3 + slot_bytes)
+                self.assertGreater(data - 2 * slot_bytes, 2713600 * 4096)
+                self.assertLess(meta + data + 256 * 1024**2, 16 * 1024**3)
+                for length in (256, 1024, 2048):
+                    context = dict(config={}, root=Path("/run"), settings=dict(program="/attention.so"),
+                                   Path=Path, prompt_length=length)
+                    with patch.dict(os.environ, CEMU_VLLM_FDM_META_BYTES=str(meta), CEMU_VLLM_FDM_DATA_BYTES=str(data)):
+                        exec(configure, dict(os=os), context)
+                    self.assertEqual((context["config"]["meta_bytes"], context["config"]["data_bytes"]), (meta, data))
+                    self.assertEqual(context["config"]["max_tokens"], length + 17)
 
     def test_recorder_selection(self):
         script = Path(__file__).resolve().parents[4] / "femu-scripts/vllm-opt-guest-test.sh"

@@ -47,7 +47,7 @@ static struct pci_dev pci;
 static struct cemu_dev device = { .pdev = &pci };
 static struct cemu_pinned_mrs entry;
 static struct ioctl_fdm_kv_bind_fragment request;
-static union cemu_kv_bind_payload wire;
+static struct cemu_kv_bind_fragment_wire wire;
 static unsigned registers, enables, rollbacks, commands, allocations, frees;
 static int registration_result, command_result, expected_version;
 static bool permission, allocation_fail, copy_fail;
@@ -100,16 +100,6 @@ static int register_input(struct file *input, int version, u64 input_bytes)
     }
     return registration_result;
 }
-static int fdmfs_register_input(struct file *input, u64 input_bytes)
-{
-    return register_input(input, 2, input_bytes);
-}
-static int fdmfs_register_async_input(struct file *input, u64 input_bytes,
-                                    struct device *dev, u64 session, u64 generation, u32 max_inflight)
-{
-    assert(dev == &pci.dev && session == 11 && generation == 12 && max_inflight == 2);
-    return register_input(input, 3, input_bytes);
-}
 static int fdmfs_register_fragment_input(struct file *input, u64 write_bytes, u32 fragment_bytes,
                                        u64 session, u64 generation, u32 head_dim,
                                        u32 element_bytes, u32 max_inflight)
@@ -153,7 +143,7 @@ static void reset(int version)
     inode = (struct inode){};
     entry = (struct cemu_pinned_mrs){ .rsid = 7, .files = { NULL, &file },
         .ranges = { { 0, 0 }, { cpu_to_le64(8192), cpu_to_le32(1 << 20) } } };
-    wire = (union cemu_kv_bind_payload){};
+    wire = (struct cemu_kv_bind_fragment_wire){};
     wire.slots = (struct cemu_kv_bind_wire){
         .magic = cpu_to_le32(0x31424b46), .version = cpu_to_le32(version),
         .session = cpu_to_le64(11), .generation = cpu_to_le64(12),
@@ -165,16 +155,9 @@ static void reset(int version)
     wire.slots.geometry[7] = cpu_to_le32(2);
     wire.slots.geometry[8] = cpu_to_le32(4096);
     if (version == 4) {
-        wire.fragment.completion_policy = cpu_to_le32(CEMU_FDM_COMPLETE_RECEIVED);
-        wire.fragment.max_pending_commands = cpu_to_le32(2);
-        wire.fragment.window_tokens = cpu_to_le64(512);
-    } else if (version == 3) {
-        wire.io = (struct cemu_fdm_io_config){
-            .completion_policy = cpu_to_le32(CEMU_FDM_COMPLETE_CONSUMED),
-            .max_inflight_packets = cpu_to_le32(2), .max_pending_commands = cpu_to_le32(2),
-            .rescue_slots = cpu_to_le32(1), .descriptor_bytes = cpu_to_le32(96),
-            .reorder_window_tokens = cpu_to_le64(512),
-        };
+        wire.completion_policy = cpu_to_le32(CEMU_FDM_COMPLETE_RECEIVED);
+        wire.max_pending_commands = cpu_to_le32(2);
+        wire.window_tokens = cpu_to_le64(512);
     }
     request = (struct ioctl_fdm_kv_bind_fragment){
         .rsid = 7, .pind = 3, .bytes = version == 2 ? 88 : 120,
@@ -187,22 +170,21 @@ static void reset(int version)
     allocation_fail = copy_fail = false;
 }
 
-static int bind_request(bool fragment)
+static int bind_request(void)
 {
-    int result = fragment ? cemu_kv_bind_fragment(&device, (unsigned long)&request) :
-                            cemu_kv_bind(&device, (unsigned long)&request);
+    int result = cemu_kv_bind_fragment(&device, (unsigned long)&request);
     assert(allocations == frees && !device.mrs_lock.held && !inode.locked);
     return result;
 }
 
 static void test_success_and_rollback(void)
 {
-    for (int version = 2; version <= 4; ++version) {
+    {
         const int results[] = { 0, 1, -EIO, -ETIMEDOUT };
         for (size_t index = 0; index < sizeof(results) / sizeof(*results); ++index) {
-            reset(version);
+            reset(4);
             command_result = results[index];
-            assert(bind_request(version == 4) == (command_result > 0 ? -EREMOTEIO : command_result));
+            assert(bind_request() == (command_result > 0 ? -EREMOTEIO : command_result));
             assert(registers == 1 && commands == 1);
             assert(enables == (command_result ? 0U : 1U) && rollbacks == (command_result ? 1U : 0U));
             assert(entry.input_registered == !command_result && inode.registered == !command_result);
@@ -210,15 +192,19 @@ static void test_success_and_rollback(void)
             if (command_result) {
                 command_result = 0;
                 commands = 0;
-                assert(!bind_request(version == 4));
+                assert(!bind_request());
                 assert(inode.registered && !inode.failed);
             }
         }
     }
     reset(4);
-    wire.fragment.completion_policy = cpu_to_le32(CEMU_FDM_COMPLETE_CONSUMED);
-    assert(!bind_request(true) && enables == 1);
-    assert(bind_request(true) == -EBUSY);
+    wire.bank_write_bytes = cpu_to_le64(request.write_bytes);
+    assert(!bind_request() && enables == 1);
+    reset(4);
+    wire.completion_policy = cpu_to_le32(CEMU_FDM_COMPLETE_CONSUMED);
+    wire.bank_write_bytes = cpu_to_le64(request.write_bytes);
+    assert(!bind_request() && enables == 1);
+    assert(bind_request() == -EBUSY);
 }
 
 static void test_rejections(void)
@@ -232,13 +218,13 @@ static void test_rejections(void)
         case 2: request.pind = 0; break;
         case 3: wire.slots.version = cpu_to_le32(3); break;
         case 4: wire.slots.protocol = cpu_to_le32(2); break;
-        case 5: wire.fragment.completion_policy = 0; break;
-        case 6: wire.fragment.max_pending_commands = cpu_to_le32(1); break;
-        case 7: wire.fragment.max_pending_commands = cpu_to_le32(65537); break;
-        case 8: wire.fragment.window_tokens = 0; break;
-        case 9: wire.fragment.window_tokens = cpu_to_le64(1025); break;
-        case 10: wire.fragment.reserved[0] = cpu_to_le64(1); break;
-        case 11: wire.fragment.reserved[1] = cpu_to_le64(1); break;
+        case 5: wire.completion_policy = 0; break;
+        case 6: wire.max_pending_commands = cpu_to_le32(1); break;
+        case 7: wire.max_pending_commands = cpu_to_le32(65537); break;
+        case 8: wire.window_tokens = 0; break;
+        case 9: wire.window_tokens = cpu_to_le64(1025); break;
+        case 10: wire.bank_write_bytes = cpu_to_le64(1); break;
+        case 11: wire.reserved = cpu_to_le64(1); break;
         case 12: wire.slots.geometry[8] = cpu_to_le32(8192); break;
         case 13: entry.ranges[1].len = cpu_to_le32(8192); break;
         case 14: request.write_bytes = (1 << 20) + 512; break;
@@ -250,20 +236,18 @@ static void test_rejections(void)
         case 20: entry.input_registered = true; expected = -EBUSY; break;
         default: registration_result = -EINVAL; break;
         }
-        assert(bind_request(true) == expected);
+        assert(bind_request() == expected);
         assert(!commands && !enables && !rollbacks && !inode.registered);
         assert(registers == (fault == 21 ? 1U : 0U));
     }
-    reset(4);
-    assert(bind_request(false) == -EINVAL && !registers);
     reset(3);
-    assert(bind_request(true) == -EINVAL && !registers);
+    assert(bind_request() == -EINVAL && !registers);
 }
 
 int main(void)
 {
     test_success_and_rollback();
     test_rejections();
-    puts("PASS: actual kernel bind routing, v2/v3 compatibility, v4 host-only config, disable/enable and rollback");
+    puts("PASS: actual kernel bind routing, old version rejection, v4 host-only config, disable/enable and rollback");
     return 0;
 }

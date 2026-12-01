@@ -151,7 +151,7 @@ bool fdm_attention_io_begin(FdmAttentionIo *io, uint64_t generation)
     return valid;
 }
 
-bool fdm_attention_io_wait(FdmAttentionIo *io, unsigned index, uint64_t bytes)
+bool fdm_attention_io_wait(FdmAttentionIo *io, unsigned index, uint64_t bytes, bool *waited)
 {
     if (!io) return true;
     int64_t limit = g_get_monotonic_time() + 30000000;
@@ -165,6 +165,7 @@ bool fdm_attention_io_wait(FdmAttentionIo *io, unsigned index, uint64_t bytes)
         if (failed) io->failed = true;
         g_mutex_unlock(&io->lock);
         if (failed || ready) return !failed;
+        if (waited) *waited = true;
         g_usleep(10);
     }
 }

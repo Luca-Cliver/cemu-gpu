@@ -2,13 +2,65 @@
 
 状态（2026-11-18）：**片段路径已完成 vLLM 双模式正式验收。** 此结论不覆盖 FlexGen 全模型或任意几何配置。
 
-以下分批记录保留当时状态；最新接线和运行方式见“第七批”，不能把模块/mock
-测试等同于真实 Guest 的 io_uring、NVMe 驱动或 GPU 模型已通过。
+**当前工作树**：FDM KV APPEND/DRAIN 仅使用命令 payload 内的片段头，不再按包编号收齐或分配补洞槽。只选择 `CEMU_FDM_IO_MODE=sync|async`。同步 APPEND 在收到片段并满足模型时间后确认；异步 APPEND 在消费后确认；两者的 DRAIN 均须等写回。槽位 trace v3 的 `command_id` 仅是设备诊断序号，分析器也可读基线的 v2 日志。
+常驻聚合服务入口为 `fdm_kv_aggregate_service_v2`，旧模块在绑定时即被拒绝。MR0 元数据改为 v5：删除整包接收位图，保留每个 head 的 K/V 就绪位图；重新构建配套 QEMU、聚合算子、客户端并更新 Guest 内核。以下分批记录描述历史提交；正式性能数字属于清理前的 CEMU `b3a5f1447` / linux-cemu `6ea4d927c`，不是清理后的 GPU 复测。
 
 本文是下一阶段 KV 片段传输改造的唯一设计依据。编码前先读本文；不得从已删除的
 旧整包设计恢复包 ID 入槽、补洞专用槽、命令保留字段或独立准入描述 DMA 方案。
 与现有代码不同的地方是待改项，不得将现有行为直接当成新需求。
 当前可运行基线及构建说明独立放在 [基线记录](FDM_KV_IO_BASELINE.md)，不作为新协议规范。
+
+## 实验：把 channel-K 转置移出 APPEND（2026-11-30）
+
+在 **Host 启动 QEMU** 的环境加 `CEMU_FDM_DEFER_CHANNEL_K=1` 开启；不设置则保持原来的三布局同步聚合。
+它是设备实现对照，不是第三种传输协议。只须重建 QEMU 和 `tests/cemu/build/fdm_kv_aggregate.so`，
+不改 Guest 内核、NVMe、PRP DMA、片段格式和 input 槽。两种设置分别可跑同步和异步。
+
+- 前台消费片段只写 token-K/V；同一流的连续 K/V 都到后推进 `accepted`。
+  此模式下 `consumed` 是 token 布局已处理，不是 channel 转置完成。
+- 每个 binding 有一个后台线程。token-K 页开始填就禁止复用；整页写满只排一次页号，
+  不持有 input 槽、不再分配目标页。锁内解析已预留的 stripe，锁外从 token 页转置，
+  全部 stripe 写好再在锁内发布。token 页可并行下放；写回与转置两者都完成才进入可回收队列。
+- SPARF 的 Q 和 KV 等待条件不变；读 channel 时已转置部分按原布局读，未转置部分在受保护的
+  token-K 页中按指定维度取数。不等凑满页；这部分 gather 仍然有开销，不能计入软件传输开销。
+- 最终 DRAIN 等整页队列清空，检查半页属于连续前缀，再转置尾页并走原三布局写回校验。
+  比较时分别看 input 消费、EXEC 等待、生成及最终 DRAIN；QEMU 解绑日志的
+  `pages` 是转置的源页数，`fallback_bytes` 是 SPARF 从 token 布局提取的 channel 元素字节数。
+
+## 同步双槽连续接收实验（2026-11-25）
+
+默认仍是一槽一片。两个 input 槽时可设置 `CEMU_FDM_SYNC_BANKS=1`（沿用历史变量名），同步和异步均可启用。
+每槽至少容纳一次最大应用写产生的全部线缆字节：原包去掉一个 512 B 头，按每
+4 KiB 数据最坏一个片头（含最后一个非整页片段）预留；单命令长度、片段协议、
+应用写次数均不变。容量是保证，不是要求同一写必须进入同一槽；也不按包 ID 等齐。
+
+- 接收端优先往尚未封闭的槽尾预留连续空间，PRP DMA 直接写到该位置，不再搬一次 KV。
+  一次命令一条片头，物理槽内偏移只用来找这条片头；逻辑 KV 坐标和 payload 偏移仍以片头为准。
+- 算子空闲时只要槽首已就绪就封槽，不等攒满。已开始的尾片 DMA 结束后，算子依次消费
+  这个槽的各片；另一槽可以连续接收。消费最后一片后才整槽复用。
+  这是一次交接多个片段，不是把多个片段重新拼包，也不改变现有缺页/忙时的重试。
+- APPEND 的同步命令仍在收到并满足自己的模型时间后确认；不等槽内其他片或聚合。
+  异步模式复用同一槽尾接收路径，但每条尾片保留自己的待完成命令，提升为槽首并消费成功后才允许回该命令的 CQE，不等整槽清空。
+  DRAIN 仍等消费及写回。双槽的容量和描述条目都是有界的，聚合持续落后时仍会背压。
+
+**复测**：Host 关闭旧 QEMU 后用 `bash CEMU/femu-scripts/build-async-guest.sh` 构建
+配套 QEMU、算子、内核和模块，按原 Llama B8 启动配置换用新内核/模块；保留原先的
+copy-only 设置及 `CEMU_NATIVE_SLOT_TRACE=1`。Guest B8/P1024/D16 使用与对照相同的标定和参数：
+
+```bash
+CEMU_FDM_SYNC_BANKS=1 CEMU_FDM_IO_MODE=sync CEMU_IO_BACKEND=ioctl \
+CEMU_FDM_LARGE_FRAGMENTS=1 CEMU_VLLM_KV_PACK=direct CEMU_VLLM_STACK_TRACE=1 \
+CEMU_VLLM_SYNC_DELIVERY=1 bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh \
+  /root/CEMU/build/copy-only-direct-softmax.json
+```
+
+对照轮只把 `CEMU_FDM_SYNC_BANKS` 改成 `0`，两轮均需干净的 NVM namespace；
+Guest 启动脚本为扩槽补足 data MR 总量，避免挤占暂存页。检查输出 token、APPEND 数、
+每片聚合次数和 DRAIN 后，再比较 Prefill 与 `fragment-summary.json` 的会话指标：
+`tail_fragments` 表示追加进槽尾的片数，`tail_received_during_other_consume` 表示
+接收完成落在另一槽消费区间的尾片数，`peak_resident_fragments` 是同时驻留的片段峰值。
+用 `queued → granted` 衡量准入等待；尾片的 `ready` 是提升为槽首并可消费的时间，
+不要把 `received → ready` 当成 DMA。分片数受物理页布局影响，对比应同时报告命令数。
 
 <a id="vllm-fragment-baseline"></a>
 ## vLLM 片段基线验收（2026-11-18）
@@ -28,6 +80,19 @@
 片段条数差异全部发生在 Prefill。这是本次观测，不是有背压时禁止重试的协议要求。
 
 以上是开启各模式诊断时的一对测量，不含权重加载；不是无 trace 的性能均值，也不能把差值单独归因给锁。
+
+## 可选实验：放宽 Guest 队列的片段字节上限
+
+B8 正式测试默认仍使用 1280 KiB 槽，不修改 Guest 队列。独立启动一轮相同配置的全新 Guest/NVM 后，可在 Guest 执行：
+
+```bash
+CEMU_FDM_LARGE_FRAGMENTS=1 CEMU_FDM_IO_MODE=sync CEMU_IO_BACKEND=ioctl \
+  bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh /path/to/matching-softmax.json
+```
+
+把最后的路径换成基线同模型的标定文件。此开关不改变应用 APPEND 数或完成边界；把槽扩为 4100 KiB，并在必要时调高 FDM 实际转发到的控制器 NSID 1 队列的 `max_sectors_kb`。这在运行期间影响该 Guest 队列的所有 I/O，不应在共享业务盘上做；脚本退出时恢复原有效值。超过硬件限制则拒绝运行。实际读回的队列设置在 `workload-settings.txt`。
+
+块层取队列上限与槽长的较小值，扣除 512 B 片头，非尾片再按页对齐。新值允许容纳一个 Llama Prefill 包的 4 MiB KV，但 iomap 已分出的 bio 不会重新合并，SG 段数等限制仍有效。应在相同 trace 设置下对比应用 APPEND 数、设备 APPEND 片段数、片长分布和 Prefill 时间，不能仅凭配置断言每包一条命令。
 
 ## 同步/异步与协议迁移的关系
 
@@ -345,10 +410,13 @@ base.version=4、transfer_protocol=3；前 88B 沿用基础配置与槽数量，
 `fdm_kv_consume.c` 复用常驻轮转、host 可见性准备、模型时间门限、writer 唤醒与
 Attention 发布。新分支调用片段入口，按结果执行 release/pause，不 pin 包、不等
 包序号。BUSY/NO_SPACE 保留游标与 input，不能冒充成功或释放数据。
-- 在片段算子调用期间，当前槽保持 CONSUMING；接收轮询可使用独立接收锁，让另一
-  空槽完成 PRP DMA，并在其模型 deadline 后发布 READY。算子返回后先关闭这个
-  并行区间并等已进入的接收轮次退出，再释放或暂停当前槽。暂存页、K/V 位图及
-  accepted 仍由元数据锁保护。这允许跨槽重叠，不意味着每两条命令一定重叠。
+- 每个 input 槽在设备运行时有独立的 payload 锁；不改变 Guest 可见的 FDM 布局。
+  队列、槽的认领与状态发布、pending 引用由共享的交接锁保护。认领后释放交接锁，
+  PRP DMA 只占目标槽。聚合在 CONSUMING 槽上持本槽锁和暂存区元数据锁，不持交接锁。
+  两条路径都先放开本槽锁，再重新取得交接锁发布结果；此间槽尚不可复用。
+  接收端不再依据并行窗口标志选择锁，也不等待聚合的元数据锁。同步仍在 received
+  并满足 deadline 后完成，异步仍等 consumed；采集 trace 时应比较空槽闲置总量及
+  rx_lock 等待，而不是仅看 metadata_lock 是否为零。
 
 `fdm_kv_attention.c` 将片段模式也纳入“KV 尚未到 input 仍允许 EXEC 等待 accepted”
 的路径与 30 秒有界等待，避免错误套用旧整包槽快照检查；Attention 算法不变。
@@ -521,8 +589,7 @@ env CEMU_FDM_KV_PROTOCOL=fragment CEMU_FDM_IO_MODE=async \
 ```
 
 上述命令逐个运行；任意失败先保留日志/排查，不自动删 FDM 文件或继续下一项。
-旧实验默认仍为 `CEMU_FDM_KV_PROTOCOL=legacy`，片段模式须显式指定，避免
-没有更新内核时悄悄回落旧协议。小规模无模型验收可沿用
+当前版本未更新内核或绑定失败时不会回落到整包协议。小规模无模型验收可沿用
 `python/fdm_multislot_guest_smoke.py`，同样设置 fragment 和相应 sync/async 环境；
 它验证文件固定、拆片、槽复用、accepted/committed 与 drain，不替代模型数值对照。
 
@@ -652,6 +719,17 @@ input 满时仍有正常容量背压，但不再有整包留槽等待其他包�
 预留、乱序窗口和接收调度能推进缺失数据，尤其不能让大量 K 消耗全部资源后
 阻止对应 V 到达。这个检查不意味着恢复补洞专用 input 槽。
 
+**暂存页池（同步和异步共用）：** bind 时按 MR 分段一次清零实际页池，保留空闲链；
+不为全部逻辑坐标固定分配页号。每条流维护独立的 `reserved_end`，只对新跨过的
+页组从池中取页，为三种布局及前方缺口建立映射；之后按坐标查表写入。
+`reserved_end` 不是就绪位，不能用于推进 `accepted`。
+
+NAND 写回成功后，页仍在驻留哈希表中，加入干净页 FIFO。聚合先用空闲页，
+不足才覆盖最早完成写回的页，并在元数据锁下摘掉旧映射、清零和绑定新坐标。
+Attention 在同一把锁下查表并复制，不会持有已淘汰的物理页地址。
+`staged_pages` 统计尚待完成写回的页，不包含干净副本；drain 不重复下刷它们。
+测量时，页池首次清零算在初始化，不算作 Prefill 加速；比较端到端时应单列 bind。
+
 ### 第一版：完整向量分片与 K/V 完成位
 
 “向量”指一个 `(batch, layer, KV head, token)` 的 K 或 V，不是该 token 的
@@ -672,6 +750,19 @@ input 满时仍有正常容量背压，但不再有整包留槽等待其他包�
 K/V 两套共 3353600B，约 3.20MiB；若另保留总就绪位图，共约 4.80MiB。
 
 ### 后续：部分向量覆盖表（详细记录，暂不实现）
+
+**2026-11-26 决定：P6 作为模型适配性工作暂缓，不阻塞当前多模型同步/异步 trace 采集。**
+目标不是继续枚举 64、128 等头维度，而是让同一 Attention/KV 语义的模型在建会话时提供几何参数
+（层数、Q/KV 头数、头维度、元素类型和上下文容量），设备按参数寻址和计算，不按模型名分支。
+不同的 KV 表示或 Attention 语义不在这项尺寸适配的范围内。
+
+恢复 P6 时，同时检查 FDMFS 的整向量注册条件、设备片段偏移校验，以及暂存页和 NAND 的读写布局；
+仅放宽 vLLM 的维度检查不够。线上仍传紧密排列的有效 KV 字节，不为适配尺寸把 96 维填成 128 维，
+不改 NVMe 命令格式。完整向量继续走原路径；只有跨片段的向量才需下面的细粒度覆盖记录。
+
+验收用例：FP16 的 96 维向量占 192 B。页对齐的紧密数据中，第 22 个向量横跨第一个 4 KiB 边界
+（64 B + 128 B）。刻意让前后两片反序到达，验证缺半时不发布就绪，补齐后 Token-K、Channel-K、
+Token-V 坐标及 Attention 输出与参考一致；同步、异步均通过，并回归现有 64/128 维路径。
 
 目标是让算子支持“一个向量分散在多个命令中”，而不是把所有模型硬编码成
 当前 OPT 的形状。布局解析由坐标、head_dim、元素大小和明确的布局版本驱动。

@@ -39,29 +39,30 @@ parent=${CEMU_NATIVE_TEST_PARENT:-/data/lihan/cemu-native-opt}
 config=$repo/tests/cemu/instattention/experiments/configs/native_opt125m_smoke.json
 csd_target=${CEMU_NATIVE_CSD_TARGET:-cpu}
 timeline=${CEMU_NATIVE_TIMELINE:-0}
+async_begin=${CEMU_SPARF_ASYNC_BEGIN:-0}
+case "$async_begin" in
+    0|1) ;;
+    *) echo 'CEMU_SPARF_ASYNC_BEGIN must be 0 or 1.' >&2; exit 1 ;;
+esac
 io_trace=${CEMU_NATIVE_IO_TRACE:-0}
 slot_trace=${CEMU_NATIVE_SLOT_TRACE:-0}
+ingress_trace=${CEMU_NATIVE_INGRESS_TRACE:-0}
+case "$ingress_trace" in
+    0) ;;
+    1) slot_trace=1; io_trace=1 ;;
+    *) echo 'CEMU_NATIVE_INGRESS_TRACE must be 0 or 1.' >&2; exit 1 ;;
+esac
+fragment_copy_only=${CEMU_FDM_FRAGMENT_COPY_ONLY:-off}
+case "$fragment_copy_only" in
+    off|on) ;;
+    *) echo 'CEMU_FDM_FRAGMENT_COPY_ONLY must be off or on.' >&2; exit 1 ;;
+esac
 if [[ "$slot_trace" != 0 && "$slot_trace" != 1 ]]; then
     echo 'CEMU_NATIVE_SLOT_TRACE must be 0 or 1.' >&2
     exit 1
 fi
-aggregate_profile=${CEMU_FDM_AGGREGATE_PROFILE:-0}
-async_aggregate=${CEMU_FDM_ASYNC_AGGREGATE:-0}
-aggregate_mode=${CEMU_FDM_AGGREGATE_MODE:-notify}
-if [[ "$async_aggregate" != 0 && "$async_aggregate" != 1 ]]; then
-    echo 'CEMU_FDM_ASYNC_AGGREGATE must be 0 or 1' >&2
-    exit 1
-fi
-if [[ "$aggregate_mode" != notify && "$aggregate_mode" != poll ]] ||
-   [[ "$aggregate_mode" == poll && "$async_aggregate" != 1 ]]; then
-    echo 'CEMU_FDM_AGGREGATE_MODE must be notify or poll; poll requires CEMU_FDM_ASYNC_AGGREGATE=1.' >&2
-    exit 1
-fi
-if [[ "$aggregate_profile" != 0 && "$aggregate_profile" != 1 ]] ||
-   [[ "$aggregate_profile" == 1 && "$io_trace" != 1 ]]; then
-    echo 'CEMU_FDM_AGGREGATE_PROFILE must be 0 or 1; enabling it requires CEMU_NATIVE_IO_TRACE=1.' >&2
-    exit 1
-fi
+async_aggregate=1
+aggregate_mode=poll
 if [[ "$io_trace" != 0 && "$io_trace" != 1 ]]; then
     echo 'CEMU_NATIVE_IO_TRACE must be 0 or 1.' >&2
     exit 1
@@ -133,6 +134,28 @@ if ! [[ "$page_limit" =~ ^[1-9][0-9]*$ ]] || (( page_limit > 16777216 )); then
     echo 'CEMU_NATIVE_PAGE_LIMIT must be in 1..16777216.' >&2
     exit 1
 fi
+if [[ -n ${CEMU_NATIVE_VLLM_ROOT:-} ]]; then
+    [[ $model =~ ^[[:alnum:]][[:alnum:]_.-]*$ ]] || { echo 'Invalid checkpoint name.' >&2; exit 1; }
+    memory=64G
+    buffer_budget=536870912
+    weights=()
+    PYTHONPATH="$repo/tests/cemu/instattention/python" python3 - "$models/$model" <<'PY'
+from pathlib import Path
+import sys
+from vllm_adapter.experiment import checkpoint_config
+from vllm_adapter.model_config import model_geometry
+import json
+
+root = Path(sys.argv[1])
+print("vLLM checkpoint:", root.name, "geometry:", model_geometry(checkpoint_config(root)))
+if not any(path.stat().st_size for pattern in ("*.safetensors", "*.bin") for path in root.glob(pattern)):
+    sys.exit(f"No checkpoint weights: {root}")
+for index in root.glob("*.index.json"):
+    shards = set(json.loads(index.read_text())["weight_map"].values())
+    if not shards or not all((root / shard).is_file() and (root / shard).stat().st_size for shard in shards):
+        sys.exit(f"Incomplete checkpoint: {index}")
+PY
+else
 case "$model" in
     OPT-125M)
         memory=8G
@@ -147,8 +170,14 @@ case "$model" in
                  "$models/$model/pytorch_model-00002-of-00003.bin"
                  "$models/$model/pytorch_model-00003-of-00003.bin")
         ;;
-    *) echo 'Usage: bash run-native-opt-test.sh [OPT-125M|OPT-13B]' >&2; exit 1 ;;
+    Meta-Llama-3.1-8B)
+        memory=64G
+        buffer_budget=536870912
+        weights=("$models/$model/model.safetensors.index.json" "$models/$model/tokenizer.json")
+        ;;
+    *) echo 'Expected OPT-125M, OPT-13B or Meta-Llama-3.1-8B.' >&2; exit 1 ;;
 esac
+fi
 case "$profile" in
     smoke) ;;
     b4-p1024-d16)
@@ -162,13 +191,19 @@ case "$profile" in
         page_limit=2097152
         ;;
     b8-p1024-d16)
-        if [[ "$model" != OPT-13B ]]; then
-            echo 'The b8-p1024-d16 profile requires OPT-13B.' >&2
+        if [[ -z ${CEMU_NATIVE_VLLM_ROOT:-} && "$model" != OPT-13B && "$model" != Meta-Llama-3.1-8B ]]; then
+            echo 'The b8-p1024-d16 profile requires OPT-13B or Meta-Llama-3.1-8B.' >&2
             exit 1
         fi
         config=$repo/tests/cemu/instattention/experiments/configs/fdm_opt13b_b8_p1024_d16.json
         buffer_budget=12884901888
         page_limit=4194304
+        ;;
+    b16-p1024-d16)
+        [[ "$model" == OPT-13B && -n ${CEMU_NATIVE_VLLM_ROOT:-} ]] || exit 1
+        config=$repo/tests/cemu/instattention/experiments/configs/fdm_opt13b_b16_p1024_d16_lun32.json
+        buffer_budget=25769803776
+        page_limit=8388608
         ;;
     b4-p1024-g1024-lun32)
         if [[ "$model" != OPT-13B ]]; then
@@ -179,11 +214,11 @@ case "$profile" in
         buffer_budget=12884901888
         page_limit=4194304
         ;;
-    *) echo 'CEMU_NATIVE_PROFILE must be smoke, b4-p1024-d16, b8-p1024-d16 or b4-p1024-g1024-lun32.' >&2; exit 1 ;;
+    *) echo "Unsupported CEMU_NATIVE_PROFILE: $profile" >&2; exit 1 ;;
 esac
 config=${CEMU_NATIVE_CONFIG:-$config}
 if [[ "$profile" == b8-p1024-d16 ]]; then
-    echo 'B8 FDM: namespace=16 GiB, Guest metadata=128 MiB, data=8 GiB across multiple MRs; input slot is sized by the Guest client for its KV packets.' >&2
+    echo 'B8 FDM: namespace=16 GiB; the Guest sizes metadata, data MRs and fragment slots.' >&2
 fi
 if [[ "$profile" == b4-p1024-g1024-lun32 ]]; then
     echo 'Bandwidth-equivalent experiment: 8 channels x 4 LUNs, 11703 ns/page read; ideal 11.2 GB/s, not calibrated NAND latency or a channel-bus model.' >&2
@@ -196,7 +231,7 @@ if [[ "$dry_run" == 1 ]]; then
         exit 1
     fi
     printf '%s\n' "model=$model" "profile=$profile" "device_config=$config" \
-        "guest_memory=$memory" "guest_vcpus=$vcpus" \
+        "guest_memory=$memory" "guest_vcpus=$vcpus" "fdm_fragment_copy_only=$fragment_copy_only" \
         "native_buffer_budget=$buffer_budget" "native_page_limit=$page_limit" \
         "native_kv_placement=$kv_placement" "nvm_backend=file" \
         "fdm_async_aggregate=$async_aggregate" "fdm_aggregate_mode=$aggregate_mode"
@@ -217,6 +252,17 @@ case "$boot_mode" in
     *) echo 'CEMU_NATIVE_BOOT_MODE must be rescue or normal.' >&2; exit 1 ;;
 esac
 
+if [[ -z ${CEMU_NATIVE_VLLM_ROOT:-} && "$model" == Meta-Llama-3.1-8B ]]; then
+    python3 - "$models/$model" <<'PY'
+import json
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+shards = set(json.loads((root / "model.safetensors.index.json").read_text())["weight_map"].values())
+if not shards or not all((root / name).is_file() and (root / name).stat().st_size for name in shards):
+    sys.exit(f"Missing indexed weight shards: {root}")
+PY
+fi
 for path in "$qemu" "$qemu_img" "$kernel" "$initrd" "${os_image:-$boot_image}" "$config" "$operator" \
             "$models/$model/config.json" "${weights[@]}"; do
     if [[ ! -r "$path" ]]; then
@@ -261,6 +307,7 @@ if shutil.which('numactl'):
     policy = {'returncode': probe.returncode, 'stdout': probe.stdout,
               'stderr': probe.stderr}
 context = {
+    'fdm_defer_channel_k': os.environ.get('CEMU_FDM_DEFER_CHANNEL_K') == '1',
     'requested_numa_policy': os.environ['CEMU_NATIVE_NUMA_POLICY'],
     'numa_test_case': os.environ.get('CEMU_NUMA_TEST_CASE'),
     'host_kernel': platform.release(),
@@ -283,6 +330,10 @@ config=$directory/device-config.json
 timeline_path=
 io_trace_path=
 slot_trace_path=
+ingress_trace_path=
+if [[ "$ingress_trace" == 1 ]]; then
+    ingress_trace_path=$directory/guest-logs/fdm-ingress.csv
+fi
 if [[ "$slot_trace" == 1 ]]; then
     slot_trace_path=$directory/guest-logs/fdm-slots.jsonl
     printf 'FDM input slot trace: %s\n' "$slot_trace_path"
@@ -294,12 +345,14 @@ fi
 if [[ "$timeline" == 1 ]]; then
     timeline_path=$directory/guest-logs/device-timeline.jsonl
 fi
-printf '%s\n' "csd_target=$csd_target" "program=$operator" "profile=$profile" \
+printf '%s\n' "csd_target=$csd_target" "program=$operator" "profile=$profile" "model=$model" \
     "guest_memory=$memory" "guest_vcpus=$vcpus" "native_buffer_budget=$buffer_budget" "native_page_limit=$page_limit" \
-    "timeline=$timeline_path" "fdm_io_trace=$io_trace_path" "aggregate_profile=$aggregate_profile" "fdm_async_aggregate=$async_aggregate" "read_diagnostics=$read_diagnostics" "device_init_order=$device_init_order" \
-    "native_kv_placement=$kv_placement" \
+    "timeline=$timeline_path" "fdm_io_trace=$io_trace_path" "fdm_async_aggregate=$async_aggregate" "read_diagnostics=$read_diagnostics" "device_init_order=$device_init_order" \
+    "native_kv_placement=$kv_placement" "sparf_async_begin=$async_begin" \
     "fdm_aggregate_mode=$aggregate_mode" \
     "fdm_slot_trace=$slot_trace_path" \
+    "fdm_ingress_trace=$ingress_trace_path" \
+    "fdm_fragment_copy_only=$fragment_copy_only" \
     "host_numa_policy=$CEMU_NATIVE_NUMA_POLICY" \
     "cuda_library_path=${CEMU_CUDA_LIBRARY_PATH:-}" \
     "${cuda_env[@]}" > "$directory/guest-logs/launch-settings.txt"
@@ -322,7 +375,7 @@ if [[ "$csd_target" == cuda ]]; then
 fi
 printf 'Device timeline: %s\n' "${timeline_path:-disabled}"
 printf 'Native read diagnostics: %s (page/LUN counters; full-scan reference issues no IO).\n' "$read_diagnostics"
-printf 'FDM asynchronous aggregation: %s (1: acknowledge input reception before aggregation).\n' "$async_aggregate"
+printf 'FDM KV uses the persistent fragment service; each binding selects its completion policy.\n'
 printf 'Device initialization order: %s\n' "$device_init_order"
 printf 'Native KV block placement: %s (shared by Native and FDM buffers)\n' "$kv_placement"
 echo 'Stop any VM using the OS backing image or this VFIO GPU before starting.'
@@ -337,6 +390,7 @@ echo 'Shutdown: poweroff in normal mode; sync; /sbin/poweroff -f in rescue mode.
 
 femu_device="femu,ftl_mode=instattention,config_file=$config,nvm_backend_file=$directory/nvm.img,native_kv_buffer_budget=$buffer_budget,native_kv_page_limit=$page_limit,native_kv_placement=$kv_placement"
 vfio_device="vfio-pci,host=$gpu,id=guestgpu0"
+femu_device+=",fdm_fragment_copy_only=$fragment_copy_only"
 early_device=$vfio_device
 late_device=$femu_device
 if [[ "$device_init_order" == femu-first ]]; then
@@ -346,9 +400,9 @@ fi
 
 cd "$repo/tests/cemu"
 env "${cuda_env[@]}" CEMU_COMPUTE_LOG=progress CEMU_COMPUTE_LOG_INTERVAL=1000 \
-    CEMU_FDM_IO_TRACE="$io_trace_path" CEMU_FDM_AGGREGATE_PROFILE="$aggregate_profile" CEMU_FDM_ASYNC_AGGREGATE="$async_aggregate" \
-    CEMU_FDM_AGGREGATE_MODE="$aggregate_mode" \
+    CEMU_FDM_IO_TRACE="$io_trace_path" \
     CEMU_FDM_SLOT_TRACE="$slot_trace_path" \
+    CEMU_FDM_INGRESS_TRACE="$ingress_trace_path" \
     CEMU_SPARF_AUTONOMOUS_TIMELINE="$timeline_path" CEMU_SPARF_READ_DIAGNOSTICS="$read_diagnostics" \
     "${numa_prefix[@]}" "$qemu" -name "CEMU-native-$model-smoke" \
     -machine q35,accel=kvm -global q35-pcihost.pci-hole64-size=256G \

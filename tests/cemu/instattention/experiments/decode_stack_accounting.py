@@ -87,7 +87,7 @@ def analyze_decode_stack(trace, calls, devices, alignment):
                     raise ValueError("invalid pure-Decode vLLM batch identity")
                 coordinates = (context["step"], context["layer"], context["read_trace"],
                     tuple((row["request_id"], row["slot"], row["start"], row["count"]) for row in batch))
-                expected["kv_append"] = len(batch)
+                expected["kv_append"] = 1 if context.get("grouped_decode") else len(batch)
                 if not context["read_trace"]:
                     del expected["trace_read"]
             else:
@@ -251,7 +251,7 @@ def vllm_stack_breakdown(trace, calls, windows, possible, guaranteed, minimum, m
         raise ValueError("no Decode interval remains after excluding diagnostic reads")
     syscalls = [(call["enter"], call["exit"]) for call in calls]
     client_calls = [span for name, spans in named.items() if name.endswith(".call_wall") for span in spans]
-    preparation = [span for name in ("decode.append_wall", "decode.value_sum_wall",
+    preparation = [span for name in ("decode.append_wall",
         "decode.mean_and_rows_wall", "decode.metadata_wall") for span in named[name]]
     preparation = interval_subtract(preparation, client_calls)
     wrappers = interval_subtract(client_calls, syscalls)
@@ -273,6 +273,7 @@ def vllm_stack_breakdown(trace, calls, windows, possible, guaranteed, minimum, m
     return dict(decode_without_trace_ns=denominator,
         diagnostic_excluded_ns=interval_size(windows) - denominator,
         syscall_outside_own_device=metric(minimum, maximum),
+        algorithm_value_sum=metric(named["decode.value_sum_wall"], named["decode.value_sum_wall"]),
         preparation=metric(preparation, preparation), client_wrappers=metric(wrappers, wrappers),
         transfer_api_and_wait=metric(transfers, transfers),
         broad_software_union=metric(broad_min, broad_max),
@@ -284,6 +285,7 @@ def vllm_stack_breakdown(trace, calls, windows, possible, guaranteed, minimum, m
         notes=[
             "Denominator is actual pure-Decode worker execute/sample windows, excluding trace read scopes; mixed steps are separate.",
             "Broad software includes caller-visible GPU/CPU transfer enqueue/wait, preparation, mean, binding wrappers and syscall complements.",
+            "value_sum is SparF algorithm work, not IO preparation; shown separately, not added to the broad software union.",
             "Transfer waits can contain producer GPU work; these are elapsed API intervals, not exclusive DMA or CPU costs.",
             "Foreground device union is matched SQ-consume..CQ-publication-begin, including queues and aggregation dependency waits.",
             "Background work outside foreground envelopes is not attributed; remaining includes model GPU compute, framework/sampling and gaps.",

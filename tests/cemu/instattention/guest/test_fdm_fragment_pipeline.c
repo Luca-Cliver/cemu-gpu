@@ -23,10 +23,11 @@ typedef struct FragmentFixture {
     uint8_t *sources[8];
     bool completed[8];
     uint32_t completions, reads, traces, wakes, notifications;
-    bool dma_error, prepare_error;
+    bool dma_error, prepare_error, expect_drain;
 } FragmentFixture;
 
 static FragmentFixture *fixture;
+static GAsyncQueue *dma_entered, *resume_dma;
 static uint64_t virtual_now, host_now;
 static long long (*aggregate)(void *, FDMKV_FragmentProgress *);
 
@@ -40,6 +41,10 @@ uint16_t dma_write_prp(FemuCtrl *ctrl, uint8_t *destination, uint32_t bytes,
 {
     assert(ctrl == &fixture->ctrl && prp1 && !prp2);
     fixture->reads++;
+    if (dma_entered) {
+        g_async_queue_push(dma_entered, fixture);
+        assert(g_async_queue_timeout_pop(resume_dma, 5 * G_TIME_SPAN_SECOND) == fixture);
+    }
     memcpy(destination, (void *)(uintptr_t)prp1, bytes);
     return fixture->dma_error ? NVME_DATA_TRAS_ERROR : NVME_SUCCESS;
 }
@@ -60,8 +65,11 @@ void fdm_kv_writer_wake(FDMKV_Binding_t *binding)
 
 bool fdm_kv_writer_drain(FDMKV_Binding_t *binding)
 {
-    assert(false);
-    return false;
+    assert(fixture->expect_drain && !binding->buffer->leases);
+    assert(fdm_kv_fragment_drain_valid(binding->buffer, binding->fragment_progress));
+    assert(binding->buffer->head_states[0].accepted == 3);
+    binding->buffer->sealed = 1;
+    return true;
 }
 
 bool fdm_kv_attention_publish_locked(FDMKV_Binding_t *binding)
@@ -86,23 +94,9 @@ bool fdm_slot_trace_enabled(void)
 }
 
 void fdm_slot_trace_event(const FDMKV_Binding_t *binding, uint64_t transfer,
-    uint32_t slot, const char *event, const FDMKV_AppendHeader_t *header)
+    uint32_t slot, const char *event, const FDMKV_Fragment *header)
 {
     assert(false);
-}
-
-FDMKV_IngressStep fdm_kv_ingress_step_locked(FDMKV_Binding_t *binding,
-    FDMKV_RescueEligible eligible, void *opaque, FDMKV_AdmissionInfo *granted)
-{
-    assert(false);
-    return FDM_KV_INGRESS_FAILED;
-}
-
-FDMKV_ReceiveResult fdm_kv_ingress_receive_locked(FDMKV_Binding_t *binding,
-    uint64_t transfer, FDMKV_AdmissionCommand *completed)
-{
-    assert(false);
-    return FDM_KV_RECEIVE_INVALID;
 }
 
 static void setup(uint32_t completion)
@@ -126,6 +120,8 @@ static void setup(uint32_t completion)
     fixture->lengths[1] = params.data_bytes;
     for (uint32_t index = 0; index < 2; index++) {
         fixture->ranges[index].addr = fixture->addresses[index];
+        fixture->ranges[index].len = fixture->lengths[index];
+        g_mutex_init(&fixture->tasks[index].payload_lock);
         fixture->ranges[index].len = fixture->lengths[index];
     }
     fixture->mrs = (MemoryRangeSet){.numr = 2, .mr = fixture->ranges,
@@ -159,11 +155,15 @@ static void teardown(void)
     }
     for (uint32_t index = 0; index < 2; index++) {
         assert(!fixture->tasks[index].pending);
+        g_free(fixture->tasks[index].entries);
         g_free(fixture->addresses[index]);
     }
     g_list_free(fixture->ctrl.fdm_kv_bindings);
     g_cond_clear(&fixture->binding.aggregate_wake);
     g_mutex_clear(&fixture->binding.fragment_rx_lock);
+    for (uint32_t index = 0; index < 2; index++) {
+        g_mutex_clear(&fixture->tasks[index].payload_lock);
+    }
     g_mutex_clear(&fixture->memory.fdm_kv_lock);
     g_rw_lock_clear(&fixture->memory.fdm_kv_binding_lock);
     g_free(fixture);
@@ -280,6 +280,23 @@ static void test_failure(uint32_t reason)
     teardown();
 }
 
+static void test_copy_only(void)
+{
+    setup(FDM_KV_COMPLETE_RECEIVED);
+    fixture->ctrl.fdm_fragment_copy_only = true;
+    NvmeRequest *request = command(0, 0, false);
+    request->stat.expire_time = virtual_now + 100;
+    assert(fdm_kv_request_claim(request) == FDM_KV_REQUEST_OWNED);
+    poll_requests();
+    assert(fixture->reads == 1 && !fixture->completions);
+    assert(request->fdm_fragment_received && request->stat.expire_time == virtual_now + 100);
+    virtual_now += 100;
+    poll_requests();
+    assert(fixture->completions == 1 && request->status == NVME_SUCCESS);
+    consume();
+    teardown();
+}
+
 static GAsyncQueue *entered_operator, *resume_operator;
 
 static long long paused_operator(void *args, FDMKV_FragmentProgress *progress)
@@ -310,6 +327,9 @@ static void test_cross_slot_dma(uint32_t policy, bool dma_error)
     assert(g_async_queue_timeout_pop(entered_operator, 5 * G_TIME_SPAN_SECOND) == fixture);
     FDMKV_InputSlot_t *slots = fixture->binding.buffer->slots;
     assert(slots[0].state == FDM_KV_SLOT_CONSUMING);
+    assert(!g_mutex_trylock(&fixture->tasks[0].payload_lock));
+    assert(g_mutex_trylock(&fixture->tasks[1].payload_lock));
+    g_mutex_unlock(&fixture->tasks[1].payload_lock);
     assert(fdm_kv_request_claim(command(1, 0, true)) == FDM_KV_REQUEST_OWNED);
     fixture->dma_error = dma_error;
     poll_requests();
@@ -333,6 +353,158 @@ static void test_cross_slot_dma(uint32_t policy, bool dma_error)
         assert(fixture->binding.buffer->head_states[0].accepted == 1);
         assert(!fixture->requests[0].status && !fixture->requests[1].status);
     }
+    g_async_queue_unref(entered_operator);
+    g_async_queue_unref(resume_operator);
+    teardown();
+}
+
+static gpointer hold_metadata(gpointer opaque)
+{
+    g_mutex_lock(&fixture->memory.fdm_kv_lock);
+    g_async_queue_push(entered_operator, fixture);
+    assert(g_async_queue_timeout_pop(resume_operator, 5 * G_TIME_SPAN_SECOND) == fixture);
+    g_mutex_unlock(&fixture->memory.fdm_kv_lock);
+    return NULL;
+}
+
+static void test_packed_banks(uint32_t policy)
+{
+    setup(policy);
+    FDMKV_Binding_t *binding = &fixture->binding;
+    binding->bank_entries = 4;
+    for (uint32_t index = 0; index < 2; index++) {
+        fixture->tasks[index].entries = g_new0(FDMKV_BankEntry, binding->bank_entries);
+    }
+    fixture->ctrl.fdm_fragment_copy_only = true;
+    entered_operator = g_async_queue_new();
+    resume_operator = g_async_queue_new();
+    binding->aggregate_fragment_fn = paused_operator;
+    assert(fdm_kv_request_claim(command(0, 0, false)) == FDM_KV_REQUEST_OWNED);
+    poll_requests();
+    GThread *worker = g_thread_new("consume-bank-a", consume_one, NULL);
+    assert(g_async_queue_timeout_pop(entered_operator, 5 * G_TIME_SPAN_SECOND) == fixture);
+    for (uint32_t index = 1; index <= 5; ++index) {
+        assert(fdm_kv_request_claim(command(index, index / 2, index % 2)) == FDM_KV_REQUEST_OWNED);
+    }
+    poll_requests();
+    /* A 正在消费，B 已收四片。异步此时一个 CQE 都不能回。 */
+    assert(fixture->reads == 5 && fixture->completions ==
+           (policy == FDM_KV_COMPLETE_RECEIVED ? 5 : 0));
+    assert(binding->slot_tasks[1].used_bytes == 4096 && binding->slot_tasks[1].entry_count == 3);
+    assert(binding->buffer->slots[0].state == FDM_KV_SLOT_CONSUMING);
+    g_async_queue_push(resume_operator, fixture);
+    g_thread_join(worker);
+    binding->aggregate_fragment_fn = aggregate;
+    poll_requests();
+    assert(fixture->completions == (policy == FDM_KV_COMPLETE_RECEIVED ? 6 : 1));
+    if (policy == FDM_KV_COMPLETE_CONSUMED) {
+        assert(fixture->completed[0]);
+        /* 逐片交接到槽首：每次只准完成刚消费的那一条，不能整槽提前返回。 */
+        while (fixture->completions < 6) {
+            unsigned before = fixture->completions;
+            consume_one(NULL);
+            poll_requests();
+            assert(fixture->completions == before + 1);
+            for (unsigned index = 0; index < 6; index++) {
+                assert(fixture->completed[index] == fixture->requests[index].fdm_fragment_consumed);
+            }
+        }
+    }
+    NvmeRequest *drain = command(6, 0, false);
+    NvmeMemoryWriteCmd *wire = (void *)&drain->cmd;
+    FDMKV_FragmentHeader *header = (void *)fixture->sources[6];
+    *header = (FDMKV_FragmentHeader){.magic = cpu_to_le32(CEMU_FDM_KV_FRAGMENT_MAGIC),
+        .version = cpu_to_le32(CEMU_FDM_KV_FRAGMENT_VERSION), .header_bytes = cpu_to_le32(512),
+        .operation = cpu_to_le32(FDM_KV_OP_DRAIN), .session_id = cpu_to_le64(17),
+        .generation = cpu_to_le64(29)};
+    wire->wl = cpu_to_le32(sizeof(*header));
+    fixture->expect_drain = true;
+    assert(fdm_kv_request_claim(drain) == FDM_KV_REQUEST_OWNED);
+    poll_requests();
+    assert(!fixture->completed[6] && !binding->buffer->sealed);
+    consume();
+    poll_requests();
+    consume();
+    poll_requests();
+    assert(fixture->completed[6] && !drain->status && binding->buffer->sealed);
+    assert(binding->buffer->head_states[0].accepted == 3 && fixture->traces == 6);
+    assert(binding->buffer->stats.append_commands == 6);
+    assert(fdm_kv_fragment_drain_valid(binding->buffer, binding->fragment_progress));
+    FDMKV_Buffer_t *buffer = binding->buffer;
+    uint32_t token_pages = DIV_ROUND_UP(buffer->layout.geometry.max_tokens, buffer->layout.token_group_tokens);
+    uint32_t verified = 0;
+    for (uint32_t bucket = 0; bucket < buffer->hash_size; bucket++) {
+        for (uint32_t page = buffer->page_hash[bucket]; page; page = buffer->staged[page].hash_next) {
+            uint64_t key = buffer->staged[page].key;
+            if (key && key != buffer->layout.pages_per_head - token_pages) {
+                continue;
+            }
+            const uint8_t *data = fdm_kv_page_data(buffer, page);
+            for (uint32_t byte = 0; byte < 3 * buffer->row_bytes; byte++) {
+                assert(data[byte] == 0x30 + 2 * (byte / buffer->row_bytes) + (key != 0));
+            }
+            verified++;
+        }
+    }
+    assert(verified == 2);
+    g_async_queue_unref(entered_operator);
+    g_async_queue_unref(resume_operator);
+    teardown();
+}
+
+static gpointer poll_one(gpointer opaque)
+{
+    poll_requests();
+    return NULL;
+}
+
+static void test_consume_during_dma(void)
+{
+    setup(FDM_KV_COMPLETE_CONSUMED);
+    assert(fdm_kv_request_claim(command(0, 0, false)) == FDM_KV_REQUEST_OWNED);
+    poll_requests();
+    virtual_now = 10000;
+    assert(fdm_kv_request_claim(command(1, 0, true)) == FDM_KV_REQUEST_OWNED);
+    dma_entered = g_async_queue_new();
+    resume_dma = g_async_queue_new();
+    GThread *worker = g_thread_new("hold-slot-dma", poll_one, NULL);
+    assert(g_async_queue_timeout_pop(dma_entered, 5 * G_TIME_SPAN_SECOND) == fixture);
+    assert(!g_mutex_trylock(&fixture->tasks[1].payload_lock));
+    consume_one(NULL);
+    assert(fixture->binding.buffer->slots[0].state == FDM_KV_SLOT_EMPTY);
+    assert(fixture->binding.buffer->slots[1].state == FDM_KV_SLOT_RECEIVING);
+    g_async_queue_push(resume_dma, fixture);
+    g_thread_join(worker);
+    g_clear_pointer(&dma_entered, g_async_queue_unref);
+    g_clear_pointer(&resume_dma, g_async_queue_unref);
+    virtual_now = 20000;
+    consume();
+    poll_requests();
+    assert(fixture->completions == 2 && fixture->binding.buffer->head_states[0].accepted == 1);
+    teardown();
+}
+
+static void test_ingress_before_operator(uint32_t policy)
+{
+    setup(policy);
+    entered_operator = g_async_queue_new();
+    resume_operator = g_async_queue_new();
+    assert(fdm_kv_request_claim(command(0, 0, false)) == FDM_KV_REQUEST_OWNED);
+    poll_requests();
+    GThread *worker = g_thread_new("hold-metadata", hold_metadata, NULL);
+    assert(g_async_queue_timeout_pop(entered_operator, 5 * G_TIME_SPAN_SECOND) == fixture);
+    /* 元数据已上锁，算子还没开始：第二片也必须在释放元数据锁之前到达槽 B。 */
+    assert(fdm_kv_request_claim(command(1, 0, true)) == FDM_KV_REQUEST_OWNED);
+    poll_requests();
+    assert(fixture->reads == 2 && fixture->requests[1].fdm_fragment_slot == 1);
+    virtual_now = 10000;
+    poll_requests();
+    assert(fixture->completions == (policy == FDM_KV_COMPLETE_RECEIVED ? 2 : 0));
+    g_async_queue_push(resume_operator, fixture);
+    g_thread_join(worker);
+    consume();
+    poll_requests();
+    assert(fixture->completions == 2 && fixture->binding.buffer->head_states[0].accepted == 1);
     g_async_queue_unref(entered_operator);
     g_async_queue_unref(resume_operator);
     teardown();
@@ -391,8 +563,29 @@ static void test_kind_completion_and_reader(void)
     teardown();
 }
 
+static void test_lock_owner_intervals(void)
+{
+    FdmKvLockTrace trace = { .enabled = true };
+    virtual_now = 10;
+    fdm_kv_lock_owner(&trace, FDM_LOCK_AGGREGATE);
+    virtual_now = 17;
+    FdmKvLockSnapshot before = fdm_kv_lock_snapshot(&trace);
+    virtual_now = 21;
+    fdm_kv_lock_owner(&trace, FDM_LOCK_OTHER);
+    virtual_now = 23;
+    fdm_kv_lock_owner(&trace, FDM_LOCK_WRITEBACK);
+    virtual_now = 30;
+    fdm_kv_lock_owner(&trace, FDM_LOCK_AGGREGATE);
+    virtual_now = 36;
+    FdmKvLockSnapshot after = fdm_kv_lock_snapshot(&trace);
+    assert(after.now - before.now == 19 && after.aggregate - before.aggregate == 10 &&
+           after.writeback - before.writeback == 7);
+    virtual_now = 0;
+}
+
 int main(int argc, char **argv)
 {
+    test_lock_owner_intervals();
     assert(argc == 2);
     void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(library);
@@ -400,6 +593,10 @@ int main(int argc, char **argv)
     assert(aggregate);
     test_completion(FDM_KV_COMPLETE_RECEIVED);
     test_completion(FDM_KV_COMPLETE_CONSUMED);
+    test_copy_only();
+    test_consume_during_dma();
+    test_ingress_before_operator(FDM_KV_COMPLETE_RECEIVED);
+    test_ingress_before_operator(FDM_KV_COMPLETE_CONSUMED);
     test_cross_slot_dma(FDM_KV_COMPLETE_RECEIVED, false);
     test_cross_slot_dma(FDM_KV_COMPLETE_CONSUMED, false);
     test_cross_slot_dma(FDM_KV_COMPLETE_CONSUMED, true);
@@ -408,6 +605,10 @@ int main(int argc, char **argv)
     }
     test_limit_and_cancel();
     test_kind_completion_and_reader();
+    aggregate = dlsym(library, "fdm_kv_aggregate_bank_fragment_v1");
+    assert(aggregate);
+    test_packed_banks(FDM_KV_COMPLETE_RECEIVED);
+    test_packed_banks(FDM_KV_COMPLETE_CONSUMED);
     dlclose(library);
     puts("fragment request/receive/aggregate/CQ pipeline: PASS (mock DMA and NAND)");
     return 0;

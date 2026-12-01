@@ -28,7 +28,7 @@ class FdmFragmentReceiveTest(unittest.TestCase):
                 "cc", "-std=c11", "-D_DEFAULT_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
                 *flags, "-I", str(build), "-I", str(ROOT / "hw/femu"),
                 *(str(ROOT / "hw/femu" / source) for source in (
-                    "fdm_kv_receive.c", "fdm_kv_fragment.c", "fdm_kv_ingress.c", "fdm_kv_admission.c")),
+                    "fdm_kv_receive.c", "fdm_kv_fragment.c")),
                 str(ROOT / "tests/cemu/instattention/guest/test_fdm_fragment_receive.c"),
                 "-o", str(build / "receive"),
             ], check=True, timeout=60)

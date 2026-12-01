@@ -3,9 +3,9 @@
 #include "fdm_kv_layout.h"
 
 static bool completion_prefix_valid(const FDMKV_Buffer_t *buffer,
-    const uint8_t *key_bitmap, const uint8_t *value_bitmap, uint64_t stride)
+    const uint8_t *key_bitmap, const uint8_t *value_bitmap, uint64_t stride, uint32_t clean_count)
 {
-    if (!buffer || buffer->failed || !buffer->initialized || !key_bitmap || !value_bitmap) {
+    if (!buffer || fdm_kv_buffer_failed(buffer) || !buffer->initialized || !key_bitmap || !value_bitmap) {
         return false;
     }
     const FDMKV_Geometry_t *geometry = &buffer->layout.geometry;
@@ -56,23 +56,7 @@ static bool completion_prefix_valid(const FDMKV_Buffer_t *buffer,
             }
         }
     }
-    return visited == buffer->stats.staged_pages;
-}
-
-bool fdm_kv_reorder_drain_valid(const FDMKV_Buffer_t *buffer, const FDMKV_Reorder *reorder)
-{
-    if (!buffer || !reorder || buffer->input_slots > CEMU_FDM_KV_MAX_INPUT_SLOTS ||
-        reorder->version != CEMU_FDM_KV_REORDER_VERSION || reorder->bytes != sizeof(*reorder) ||
-        reorder->rescue_transfer || reorder->rescue_pages) {
-        return false;
-    }
-    for (uint32_t slot = 0; slot < buffer->input_slots; slot++) {
-        if (reorder->reserved_transfer[slot]) {
-            return false;
-        }
-    }
-    return completion_prefix_valid(buffer, reorder->token_bitmap, reorder->token_bitmap,
-                                    reorder->bitmap_stride);
+    return visited == buffer->stats.staged_pages + clean_count;
 }
 
 bool fdm_kv_fragment_drain_valid(const FDMKV_Buffer_t *buffer,
@@ -92,7 +76,7 @@ bool fdm_kv_fragment_drain_valid(const FDMKV_Buffer_t *buffer,
     }
     /* K 或 V 单边到达、后序缺口均不能用最终 flush 当成成功补齐。 */
     return completion_prefix_valid(buffer, progress->key_bitmap, progress->value_bitmap,
-                                    progress->bitmap_stride);
+                                    progress->bitmap_stride, progress->clean_count);
 }
 
 typedef struct FdmKvArena {
@@ -170,7 +154,6 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
     uint64_t pool_pages;
     uint64_t domains;
     uint64_t writebacks;
-    uint64_t units;
 
     uint32_t hash_size = 1;
     uintptr_t meta_start;
@@ -181,10 +164,9 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
     FDMKV_InputSlot_t slots[CEMU_FDM_KV_MAX_INPUT_SLOTS] = {0};
     FDMKV_ReceiveState_t receives[CEMU_FDM_KV_MAX_INPUT_SLOTS] = {0};
     uint64_t input_pool_bytes;
-    FDMKV_Reorder *reorder = NULL;
-    uint8_t *token_bitmap = NULL;
     FDMKV_FragmentProgress *progress = NULL;
     uint8_t *key_bitmap = NULL, *value_bitmap = NULL;
+    uint64_t *reserved_end = NULL;
 
     if (!params || !result) {
         return false;
@@ -193,16 +175,10 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
     FDMKV_InitParams_t config = *params;
 
     if (config.fragment_window_tokens && (!config.fragment_progress || !config.input_slots ||
-        config.reorder_window_tokens || config.fragment_window_tokens > config.geometry.max_tokens)) {
+        config.fragment_window_tokens > config.geometry.max_tokens)) {
         return false;
     }
-    uint64_t window_tokens = config.fragment_window_tokens ? config.fragment_window_tokens :
-                                                             config.reorder_window_tokens;
-
-    if (config.reorder_window_tokens && (!config.reorder || !config.input_slots ||
-        config.reorder_window_tokens > config.geometry.max_tokens)) {
-        return false;
-    }
+    uint64_t window_tokens = config.fragment_window_tokens;
 
     if (config.input_slots > CEMU_FDM_KV_MAX_INPUT_SLOTS ||
         config.segment_count > CEMU_FDM_KV_MAX_DATA_MRS ||
@@ -319,10 +295,7 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
 
     writebacks = MIN(pool_pages, pool_pages / config.block_pages + domains + 1);
 
-    units = config.input_bytes / CEMU_FDM_KV_RECEIVE_UNIT_BYTES;
-    receive.bitmap_bytes = units / 8 + (units % 8 != 0);
     receive.state = FDM_KV_RX_EMPTY;
-    receive.next_request_id = 1;
 
     arena = (FdmKvArena){
         .base = config.meta_addr,
@@ -331,9 +304,6 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
 
     buffer = fdm_kv_take(&arena, 1, sizeof(*buffer));
     candidate.receive = fdm_kv_take(&arena, 1, sizeof(*candidate.receive));
-
-    receive.received_bitmap = fdm_kv_take(
-        &arena, receive.bitmap_bytes, 1);
 
     candidate.head_states = fdm_kv_take(
         &arena, candidate.layout.head_count,
@@ -356,45 +326,32 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
     if (config.input_slots) {
         candidate.input_slots = config.input_slots;
         candidate.slots = fdm_kv_take(&arena, config.input_slots, sizeof(*candidate.slots));
-        candidate.received_heads = fdm_kv_take(&arena, candidate.layout.head_count,
-                                             sizeof(*candidate.received_heads));
-        if (!candidate.slots || !candidate.received_heads) {
+        if (!candidate.slots) {
             return false;
         }
         for (uint32_t index = 0; index < config.input_slots; index++) {
             receives[index] = receive;
             slots[index].input = (uint8_t *)config.data_addr + index * config.input_bytes;
             slots[index].receive = index ? fdm_kv_take(&arena, 1, sizeof(receive)) : candidate.receive;
-            if (index) {
-                receives[index].received_bitmap = fdm_kv_take(&arena, receive.bitmap_bytes, 1);
-            }
-            if (!slots[index].receive || !receives[index].received_bitmap) {
+            if (!slots[index].receive) {
                 return false;
             }
         }
-        candidate.next_receive_id = 1;
-        candidate.next_aggregate_id = 1;
     }
 
     uint64_t bitmap_stride = config.geometry.max_tokens / 8 +
                               (config.geometry.max_tokens % 8 != 0);
-    if (config.reorder_window_tokens) {
-        reorder = fdm_kv_take(&arena, 1, sizeof(*reorder));
-        token_bitmap = fdm_kv_take(&arena, candidate.layout.head_count, bitmap_stride);
-        if (!reorder || !token_bitmap) {
-            return false;
-        }
-    }
     if (config.fragment_window_tokens) {
         progress = fdm_kv_take(&arena, 1, sizeof(*progress));
         key_bitmap = fdm_kv_take(&arena, candidate.layout.head_count, bitmap_stride);
         value_bitmap = fdm_kv_take(&arena, candidate.layout.head_count, bitmap_stride);
-        if (!progress || !key_bitmap || !value_bitmap) {
+        reserved_end = fdm_kv_take(&arena, candidate.layout.head_count, sizeof(*reserved_end));
+        if (!progress || !key_bitmap || !value_bitmap || !reserved_end) {
             return false;
         }
     }
 
-    if (!buffer || !candidate.receive || !receive.received_bitmap ||
+    if (!buffer || !candidate.receive ||
         !candidate.head_states || !candidate.staged || !candidate.blocks ||
         !candidate.page_hash || !candidate.writebacks || !candidate.segments) {
         return false;
@@ -439,20 +396,23 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
     memset(config.meta_addr, 0, arena.used);
 
     *buffer = candidate;
-    if (reorder) {
-        *reorder = (FDMKV_Reorder){ .version = CEMU_FDM_KV_REORDER_VERSION,
-            .bytes = sizeof(*reorder), .window_tokens = config.reorder_window_tokens,
-            .bitmap_stride = bitmap_stride, .token_bitmap = token_bitmap };
-    }
     if (progress) {
         *progress = (FDMKV_FragmentProgress) {
             .version = CEMU_FDM_KV_FRAGMENT_PROGRESS_VERSION, .bytes = sizeof(*progress),
             .window_tokens = window_tokens, .bitmap_stride = bitmap_stride,
             .key_bitmap = key_bitmap, .value_bitmap = value_bitmap,
+            .reserved_end = reserved_end,
         };
     }
     *buffer->receive = receive;
     memcpy(buffer->segments, segments, config.segment_count * sizeof(*segments));
+    /* 只清零页池，不触碰 input 和 MR 末尾的未分配空间。 */
+    for (uint32_t index = 0; index < config.segment_count; index++) {
+        if (segments[index].page_count) {
+            memset(segments[index].address + (index ? 0 : data_offset), 0,
+                   (uint64_t)segments[index].page_count * config.geometry.page_bytes);
+        }
+    }
     if (config.input_slots) {
         memcpy(buffer->slots, slots, config.input_slots * sizeof(*slots));
         for (uint32_t index = 0; index < config.input_slots; index++) {
@@ -472,9 +432,6 @@ bool fdm_kv_buffer_init(const FDMKV_InitParams_t *params, FDMKV_Buffer_t **resul
 
     buffer->initialized = 1;
     *result = buffer;
-    if (config.reorder) {
-        *config.reorder = reorder;
-    }
     if (config.fragment_progress) {
         *config.fragment_progress = progress;
     }

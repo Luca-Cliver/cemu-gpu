@@ -5,7 +5,40 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 from vllm_adapter.session import Config, Session
+
+
+class BatchMeanTest(unittest.TestCase):
+    def test_batch_mean_matches_reference_across_reordered_steps(self):
+        config = Config("unused", "unused", "unused", request_capacity=3, fixed_batch_size=3)
+        sessions = []
+        for mode in ("0", "1"):
+            with patch.dict(os.environ, CEMU_VLLM_BATCH_MEAN=mode, CEMU_VLLM_DECODE_APPEND="layer"):
+                sessions.append(Session(config, 2, 4, 2, 8, 1, store=MagicMock(), device=MagicMock()))
+        random = np.random.default_rng(171)
+        ids = ["a", "b", "c"]
+        schedules = [session.plan(ids, [0] * 3, [4] * 3, [4] * 3) for session in sessions]
+        for layer in range(2):
+            values = random.normal(size=(3, 4, 2, 8)).astype(np.float16)
+            for session, work in zip(sessions, schedules):
+                for item, value in zip(work, values):
+                    session.update_value_sum(item, layer, value)
+        for step, order in enumerate((ids, ids[::-1], ids)):
+            schedules = [session.plan(order, [4 + step] * 3, [4] * 3, [1] * 3) for session in sessions]
+            for layer in range(2):
+                values = random.normal(size=(3, 2, 8)).astype(np.float16)
+                for session, work in zip(sessions, schedules):
+                    session.append_decode_layer(work, layer, values, values)
+                    session.decode_batch(work, layer, None)
+                baseline, batched = [session.device.run_decode.call_args for session in sessions]
+                np.testing.assert_array_equal(baseline.args[3], batched.args[3])
+                self.assertEqual(baseline.kwargs["batch_rows"], batched.kwargs["batch_rows"])
+                for item in work:
+                    np.testing.assert_array_equal(sessions[0]._sums[item.slot, layer],
+                                                  sessions[1]._sums[item.slot, layer])
+        sessions[1].finish(ids)
+        self.assertFalse(sessions[1]._layer_sums)
 
 
 class VllmSessionCleanupTest(unittest.TestCase):
@@ -64,6 +97,17 @@ class VllmSessionCleanupTest(unittest.TestCase):
             session = self.session().open()
         self.assertEqual(self.store_factory.call_args.kwargs["input_slots"], 2)
         session.close()
+
+    def test_direct_pack_default_and_legacy_baseline(self):
+        for mode, direct in ((None, True), ("legacy", False)):
+            with patch.dict(os.environ):
+                if mode is None:
+                    os.environ.pop("CEMU_VLLM_KV_PACK", None)
+                else:
+                    os.environ["CEMU_VLLM_KV_PACK"] = mode
+                session = self.session().open()
+                self.assertEqual(self.store_factory.call_args.kwargs["direct_pack"], direct)
+                session.close()
 
     def test_existing_directory_is_not_claimed(self):
         self.directory.mkdir()

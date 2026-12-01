@@ -81,12 +81,6 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
             nvme_addr_read(n, addr, (void *)&cmd, sizeof(cmd));
         }
 
-        if (n->native_kv && fdm_kv_input_busy(n, &cmd)) {
-            if (!sq->fdm_input_wait_started) {
-                sq->fdm_input_wait_started = clock_ns();
-            }
-            break;
-        }
         pthread_spin_lock(&sq->lock);
         if (n->native_kv && QTAILQ_EMPTY(&sq->req_list)) {
             pthread_spin_unlock(&sq->lock);
@@ -109,18 +103,8 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
         req->p2p_req = 0;
         req->sparf_cancelled = NULL;
         req->read_observation = NULL;
-        req->fdm_kv_pending = false;
-        req->fdm_ingress_transfer = 0;
-        req->fdm_ingress_handle = 0;
-        req->fdm_ingress_final = false;
+        req->fdm_trace_command_id = 0;
         fdm_io_trace_begin(req);
-        if (sq->fdm_input_wait_started) {
-            if (req->fdm_io_trace.enabled) {
-                req->fdm_io_trace.input_slot_wait_ns = req->fdm_io_trace.sq_seen - sq->fdm_input_wait_started;
-                req->fdm_io_trace.sq_seen = sq->fdm_input_wait_started;
-            }
-            sq->fdm_input_wait_started = 0;
-        }
         if (n->native_kv) {
             n->native_inflight++;
         }
@@ -147,7 +131,7 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
         req->poller = n->multipoller_enabled ? index_poller : 1;
 
         FDMKV_RequestClaim claimed = n->native_kv ? fdm_kv_request_claim(req) :
-                                                   FDM_KV_REQUEST_LEGACY;
+                                                   FDM_KV_REQUEST_UNCLAIMED;
         /* 新路径先保留真实请求及准入上下文，再确认消费 SQ；等待不占住 SQ 头。 */
         if (n->native_kv) {
             nvme_inc_sq_head(sq);
@@ -356,14 +340,6 @@ static void nvme_process_cq_cpl(FemuCtrl *n, int index_poller)
         }
         if (!cq->is_active)
             continue;
-        if (req->fdm_kv_pending) {
-            if (!fdm_kv_complete_write(req)) {
-                pqueue_pop(pq);
-                QTAILQ_INSERT_TAIL(&deferred, req, entry);
-                continue;
-            }
-            now = clock_ns();
-        }
         FDM_IO_STAMP(req, cq_begin);
         nvme_post_cqe(cq, req);
         FDM_IO_STAMP(req, cq_end);

@@ -59,6 +59,11 @@ void cemu_kv_io_destroy(CemuKvIo *io)
     }
 }
 
+CemuKvStatus cemu_kv_io_release_experiment(CemuKvIo *io, const CemuKvIdentity *owner)
+{
+    return io ? cemu_kv_map_release_experiment(&io->map, owner) : CEMU_KV_INVALID;
+}
+
 CemuKvStatus cemu_kv_io_register(CemuKvIo *io, const CemuKvIdentity *identity,
                                const CemuKvGeometry *geometry)
 {

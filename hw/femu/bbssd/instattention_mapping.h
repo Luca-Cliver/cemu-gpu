@@ -54,6 +54,7 @@ typedef struct CemuKvMap CemuKvMap;
 
 CemuKvStatus cemu_kv_map_create(const CemuKvMapConfig *config, CemuKvMap **result);
 void cemu_kv_map_destroy(CemuKvMap *map);
+CemuKvStatus cemu_kv_map_release_experiment(CemuKvMap **map, const CemuKvIdentity *owner);
 CemuKvStatus cemu_kv_map_register(CemuKvMap *map,
                                 const CemuKvIdentity *identity,
                                 const CemuKvGeometry *geometry);

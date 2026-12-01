@@ -50,8 +50,14 @@ class CemuVllmTest(unittest.TestCase):
     def test_modeled_budgets_reach_device_without_trace_read(self):
         self.run_pipeline(compression=1, top_r=128, kv_heads=4, profile=True, modeled=True)
 
-    def run_pipeline(self, compression, top_r, scale=128**-0.5, batch_size=2, kv_heads=2,
-                     profile=False, modeled=False):
+    def test_fdm_64d_gqa_and_mha(self):
+        for kv_heads in (2, 4):
+            with self.subTest(kv_heads=kv_heads):
+                self.run_pipeline(compression=1, top_r=64, kv_heads=kv_heads, head_dim=64)
+
+    def run_pipeline(self, compression, top_r, scale=None, batch_size=2, kv_heads=2,
+                     profile=False, modeled=False, head_dim=128):
+        scale = head_dim**-0.5 if scale is None else scale
         profiler = PhaseProfiler() if profile else None
         layers = 1 if batch_size == 4 or kv_heads == 4 else 2  # Fit the fixture's 3 MiB KV pool.
         with tempfile.TemporaryDirectory(prefix="vllm-cemu-") as directory, ExitStack() as stack:
@@ -99,8 +105,8 @@ class CemuVllmTest(unittest.TestCase):
                 def close(self):
                     pass
 
-            store = stack.enter_context(harness.make_store(directory, batch_size, layers, kv_heads, 272, 1, np.float16))
-            layout = SparfKvCacheLayout(KvLayoutConfig(layers, 272, batch_size, kv_heads, 128, np.float16))
+            store = stack.enter_context(harness.make_store(directory, batch_size, layers, kv_heads, 272, 1, np.float16, head_dim))
+            layout = SparfKvCacheLayout(KvLayoutConfig(layers, 272, batch_size, kv_heads, head_dim, np.float16))
             slot = CemuSparfDevice(
                 layout, "unused", "unused", "unused", directory, "unused", 4, top_r,
                 compression_ratio=compression, autonomous=True, grouped_store=store,
@@ -113,7 +119,7 @@ class CemuVllmTest(unittest.TestCase):
             stack.callback(slot.close)
             config = Config(directory, "unused", "unused", request_capacity=batch_size,
                             max_tokens=272, compression_ratio=compression)
-            session = Session(config, layers, 4, kv_heads, 128, scale, store=store, device=slot,
+            session = Session(config, layers, 4, kv_heads, head_dim, scale, store=store, device=slot,
                               profiler=profiler)
             rng = np.random.default_rng(1729)
             history = {}
@@ -122,7 +128,7 @@ class CemuVllmTest(unittest.TestCase):
             append_count = batch_size * layers
             for w in initial:
                 for layer in range(layers):
-                    k = (rng.standard_normal((w.count, kv_heads, 128)) * .2).astype(np.float16)
+                    k = (rng.standard_normal((w.count, kv_heads, head_dim)) * .2).astype(np.float16)
                     v = rng.standard_normal(k.shape).astype(np.float16)
                     session.append(w, layer, k, v)
                     history[(w.request_id, layer)] = (k, v)
@@ -136,7 +142,7 @@ class CemuVllmTest(unittest.TestCase):
                 for layer in range(layers):
                     expected, queries = [], []
                     for w in work:
-                        k = (rng.standard_normal((1, kv_heads, 128)) * .2).astype(np.float16)
+                        k = (rng.standard_normal((1, kv_heads, head_dim)) * .2).astype(np.float16)
                         v = rng.standard_normal(k.shape).astype(np.float16)
                         session.append(w, layer, k, v)
                         old_k, old_v = history[(w.request_id, layer)]
@@ -144,8 +150,8 @@ class CemuVllmTest(unittest.TestCase):
                         history[(w.request_id, layer)] = (all_k, all_v)
                         # Unique FP16 magnitudes avoid unspecified top-r tie
                         # choices between the NumPy and device selectors.
-                        q = (np.stack([rng.permutation(np.arange(1, 129))
-                                       for _ in range(4)]).reshape(1, 4, 128) / 64)
+                        q = (np.stack([rng.permutation(np.arange(1, head_dim + 1))
+                                       for _ in range(4)])[None] / 64)
                         q = (q * rng.choice([-1, 1], size=q.shape)).astype(np.float16)
                         expected.append(sparf_attention(q.astype(np.float32) * scale,
                             all_k[:, None], all_v[:, None], top_r, math.ceil(w.end / compression)).output)

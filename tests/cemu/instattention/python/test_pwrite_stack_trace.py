@@ -61,11 +61,15 @@ class PwriteStackTraceTest(unittest.TestCase):
         from test_sparf_autonomous_timeline import sample
 
         names = [("vllm.prefill.step_wall", 0, 10), ("vllm.decode.step_wall", 10, 600),
-                 ("terminal_drain.wall", 600, 700), ("decode.execute_wait_wall", 10, 540)]
+                 ("terminal_drain.wall", 600, 700), ("decode.execute_wait_wall", 10, 540),
+                 ("prefill.append_wall", 1, 4), ("prefill.value_sum_wall", 4, 10)]
         trace = dict(version=1, clock="clock_gettime(CLOCK_MONOTONIC)", clocksource="hpet", stack=True,
                      intervals=[dict(name=name, start_ns=start, end_ns=end) for name, start, end in names])
         report = TRACE.phase_accounting(trace, [], [], dict(offset_lower_ns=0, offset_upper_ns=0), sample(), 1)
         self.assertEqual(report["phases"]["decode"]["window_ns"], 590)
+        categories = report["phases"]["prefill"]["categories"]
+        self.assertEqual(categories["algorithm_value_sum"]["target_ns"], 6)
+        self.assertEqual(categories["client_preparation"]["target_ns"], 3)
         self.assertEqual(report["decode_request_wait"]["status"], "not_applicable")
         self.assertNotIn("mixed", report["phases"])
 

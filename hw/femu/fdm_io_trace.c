@@ -2,6 +2,8 @@
 #include "hw/femu/nvme.h"
 #include "hw/femu/csd/memory.h"
 #include "fdm_io_trace.h"
+#include "fdm_kv_fragment.h"
+#include "fdm_kv_protocol.h"
 #include "fdm_kv_binding.h"
 
 static GMutex trace_lock;
@@ -29,8 +31,8 @@ bool fdm_slot_trace_enabled(void)
     return slot_trace_file != NULL;
 }
 
-void fdm_slot_trace_event(const FDMKV_Binding_t *binding, uint64_t transfer,
-    uint32_t slot, const char *event, const FDMKV_AppendHeader_t *header)
+void fdm_slot_trace_event(const FDMKV_Binding_t *binding, uint64_t command_id,
+    uint32_t slot, const char *event, const FDMKV_Fragment *header)
 {
     if (!fdm_slot_trace_enabled()) {
         return;
@@ -41,24 +43,45 @@ void fdm_slot_trace_event(const FDMKV_Binding_t *binding, uint64_t transfer,
     int written = fprintf(slot_trace_file,
         "{\"version\":%u,\"protocol\":\"%s\",\"clock\":\"device_virtual_ns\",\"event\":\"%s\","
         "\"ns\":%llu,\"controller\":%d,\"session\":%llu,\"generation\":%llu,"
-        "\"transfer_id\":%llu,\"slot\":%u,\"slots\":%u,\"completion_policy\":%u,\"failed\":%s,"
+        "\"command_id\":%llu,\"slot\":%u,\"slots\":%u,\"completion_policy\":%u,\"failed\":%s,"
         "\"packet_id\":%llu,\"bytes\":%llu,\"payload_bytes\":%llu,\"operation\":%u,\"batch\":%u,"
-        "\"layer\":%u,\"token_first\":%llu,\"token_count\":%u}\n",
-        binding->fragment_progress ? 2U : 1U,
-        binding->fragment_progress ? "fragment" : "legacy", event,
+        "\"layer\":%u,\"token_first\":%llu,\"token_count\":%u,"
+        "\"bank_entries\":%u,\"slot_bytes\":%llu,\"grant_offset\":%u",
+        3U, "fragment", event,
         (unsigned long long)now, binding->fdm_ns->ctrl->drive_id,
         (unsigned long long)buffer->identity.session_id,
         (unsigned long long)buffer->identity.generation,
-        (unsigned long long)transfer, slot, buffer->input_slots, binding->fragment_completion_policy,
-        buffer->failed ? "true" : "false",
-        (unsigned long long)(header ? header->request_id : 0),
-        (unsigned long long)(header ? header->wire_bytes : 0),
-        (unsigned long long)(header ? header->payload_bytes : 0),
-        header ? header->operation : 0, header ? header->batch : 0,
+        (unsigned long long)command_id, slot, buffer->input_slots, binding->fragment_completion_policy,
+        fdm_kv_buffer_failed(buffer) ? "true" : "false",
+        0ULL,
+        (unsigned long long)(header ? (header->payload_length + 1023) & ~511ULL : 0),
+        (unsigned long long)(header ? header->payload_length : 0),
+        header ? (header->token_count ? FDM_KV_OP_APPEND : FDM_KV_OP_DRAIN) : 0, header ? header->batch : 0,
         header ? header->layer : 0,
         (unsigned long long)(header ? header->token_first : 0),
-        header ? header->token_count : 0);
-    if (written < 0) {
+        header ? header->token_count : 0, binding->bank_entries,
+        (unsigned long long)buffer->input_bytes,
+        slot < buffer->input_slots && !strcmp(event, "granted") ?
+            binding->slot_tasks[slot].grant_offset : 0);
+    if (header && header->decode_rows) {
+        /* 只记录本片实际触及的行，不能将整包的行都算成本片的依赖。 */
+        uint64_t half = header->payload_bytes / 2, width = half / header->batch_count;
+        uint64_t begin = header->payload_offset, end = begin + header->payload_length;
+        const char *separator = "";
+        fputs(",\"decode_rows\":[", slot_trace_file);
+        for (uint32_t row = 0; row < header->batch_count; row++) {
+            uint64_t start = row * width;
+            if ((begin < start + width && start < end) ||
+                (begin < half + start + width && half + start < end)) {
+                fprintf(slot_trace_file, "%s[%u,%u]", separator,
+                        fdm_kv_wire_u32(header->decode_rows, row * 8),
+                        fdm_kv_wire_u32(header->decode_rows, row * 8 + 4));
+                separator = ",";
+            }
+        }
+        fputc(']', slot_trace_file);
+    }
+    if (fputs("}\n", slot_trace_file) == EOF || written < 0) {
         femu_err("FDM slot trace write failed\n");
     }
     g_mutex_unlock(&slot_trace_lock);
@@ -203,26 +226,6 @@ static void emit_trace(NvmeRequest *request, FemuCtrl *ctrl, uint16_t qid)
     APPEND_FIELD(drain_retry_ns);
     APPEND_FIELD(model_retry_ns);
     APPEND_FIELD(aggregate_yield_ns);
-    if (trace->aggregate_profile.calls) {
-        const FDMKV_AggregateProfile *profile = &trace->aggregate_profile;
-        g_string_append(line, "\"aggregate_profile\":{\"version\":1,\"host_ns\":{");
-#define PROFILE_STAGE(name) g_string_append_printf(line, "\"" #name "\":%llu,", \
-            (unsigned long long)profile->host_ns[FDM_KV_AGG_STAGE_##name]);
-        FDM_KV_AGGREGATE_PROFILE_STAGES(PROFILE_STAGE)
-#undef PROFILE_STAGE
-        g_string_truncate(line, line->len - 1);
-        g_string_append(line, "},");
-#define PROFILE_COUNT(name) g_string_append_printf(line, "\"" #name "\":%llu,", \
-            (unsigned long long)profile->name);
-        PROFILE_COUNT(calls)
-        PROFILE_COUNT(successful_calls)
-        PROFILE_COUNT(new_pages)
-        PROFILE_COUNT(copied_bytes)
-        PROFILE_COUNT(channel_elements)
-#undef PROFILE_COUNT
-        g_string_truncate(line, line->len - 1);
-        g_string_append(line, "},");
-    }
     g_string_append_printf(line, "\"cq_full\":%llu}\n", (unsigned long long)trace->cq_full);
 #undef APPEND_FIELD
     g_mutex_lock(&trace_lock);

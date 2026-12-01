@@ -14,7 +14,7 @@ softmmu_ss.add(when: 'CONFIG_FEMU_PCI', if_true: files(
   'bbssd/instattention_attention.c',
   'fdm_kv_layout.c', 'fdm_kv_buffer.c', 'fdm_kv_binding.c', 'fdm_kv_receive.c',
   'fdm_kv_fragment.c',
-  'fdm_kv_admission.c', 'fdm_kv_ingress.c', 'fdm_kv_request.c', 'fdm_kv_consume.c',
+  'fdm_kv_request.c', 'fdm_kv_consume.c',
   'fdm_kv_fragment_request.c',
   'fdm_kv_writer.c', 'fdm_kv_attention.c', 'fdm_attention_io.c', 'fdm_io_trace.c',
   'csd/memory.c', 'csd/compute.c', 'csd/sched.c', 'csd/sched_fifo.c',
