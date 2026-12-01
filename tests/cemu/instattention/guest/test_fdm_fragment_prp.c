@@ -16,6 +16,12 @@
 #define BLK_STS_OK 0
 #define BLK_STS_RESOURCE 1
 #define BLK_STS_IOERR 2
+#define BLK_STS_NOSPC 4
+#define cpu_to_le16(value) htole16(value)
+struct fdm_ssd_extent { u64 start, sectors, next; };
+#define atomic64_read(ptr) (*(ptr))
+#define atomic64_try_cmpxchg(ptr, expected, desired) \
+    __atomic_compare_exchange_n(ptr, expected, desired, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)
 #define BUILD_BUG_ON(expression) _Static_assert(!(expression), #expression)
 #define DIV_ROUND_UP(value, divisor) (((value) + (divisor) - 1) / (divisor))
 #define min_t(type, left, right) ((type)(left) < (type)(right) ? (type)(left) : (type)(right))
@@ -71,6 +77,7 @@ struct bio {
     struct bio *bi_next;
     struct {
         const struct cemu_fdm_fragment_io *fragment;
+        u64 ssd_lba;
     } bi_cemu;
     struct bvec_iter bi_iter;
     struct bio_vec *vectors;
@@ -364,6 +371,33 @@ static void test_prepare_rejection(void)
     assert(!active_allocations);
 }
 
+static void test_ssd_destination(void)
+{
+    reset_allocations();
+    struct cemu_fdm_fragment_io io = make_io(4096);
+    struct fdm_ssd_extent extent = {.start = 2048, .sectors = 26, .next = 8};
+    io.ssd = &extent;
+    struct nvme_iod iod = {.nr_allocations = -1};
+    struct bio bio = {.bi_cemu.fragment = &io};
+    struct request_queue queue = {.max_hw_sectors = 2560, .logical_block_size = 512};
+    struct request request = {.bio = &bio, .iod = &iod, .q = &queue,
+                              .sector = extent.start + io.input_sector, .bytes = 4096};
+    for (unsigned attempt = 0; attempt < 4; attempt++) {
+        if (attempt >= 2)
+            bio.bi_cemu.ssd_lba = 0;
+        int result = nvme_cemu_prepare_fragment(&device, &request);
+        if (attempt < 3) {
+            assert(result == BLK_STS_OK);
+            assert(le64toh(iod.cmd.rw.slba) == extent.start + (attempt == 2 ? 17 : 8));
+            assert(le16toh(iod.cmd.rw.length) == 8);
+        } else {
+            assert(result == BLK_STS_NOSPC);
+        }
+        nvme_cemu_free_fragment(&device, &iod);
+    }
+    assert(extent.next == 26);
+}
+
 static void test_block_split(bool fragment, unsigned total, unsigned maximum,
                              unsigned segments, unsigned expected, unsigned flags)
 {
@@ -397,6 +431,7 @@ static void test_block_split(bool fragment, unsigned total, unsigned maximum,
 
 int main(void)
 {
+    test_ssd_destination();
     test_ranges();
     test_prepare_rejection();
     test_block_split(true, 8192, 8192, 128, 4096, 0);

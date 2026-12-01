@@ -5,6 +5,7 @@
 
 #include <cstring>
 #include <dlfcn.h>
+#include <sys/vfs.h>
 #include <chrono>
 #include <limits>
 #include <stdexcept>
@@ -139,7 +140,23 @@ PYBIND11_MODULE(_cemu_client, module)
     module.doc() = "Guest-side Python bindings for CEMU computational-storage commands";
     module.attr("IO_PROFILE_VERSION") = 1;
     module.attr("URING_DEPTH") = cemu::instattention::kUringDepth;
+    module.def("check_ssd_input", [](int fd) {
+        struct statfs info{};
+        if (fstatfs(fd, &info) < 0)
+            throw std::system_error(errno, std::generic_category(), "fstatfs");
+        if (info.f_type != 0x53534b56)
+            throw std::invalid_argument("SSD experiment requires fdmfs_ssd/input");
+    });
     py::class_<PackedKv>(module, "PackedKv")
+        .def("ssd_wire_view", [](const PackedKv &packet, const py::bytes &header) {
+            if (!packet.owner || PyBytes_GET_SIZE(header.ptr()) != 512)
+                throw py::value_error("expected a live KV packet and a padded header");
+            std::memcpy(packet.data(), PyBytes_AS_STRING(header.ptr()), 512);
+            py::capsule lease(new std::shared_ptr<void>(packet.owner), [](void *ptr) {
+                delete static_cast<std::shared_ptr<void> *>(ptr);
+            });
+            return py::array_t<std::uint8_t>(packet.wire_bytes, packet.data(), lease);
+        })
         .def("payload_view", [](const PackedKv &packet) {
             if (!packet.owner) throw py::value_error("KV packet already submitted");
             // numpy/Torch 视图独立持有租约；提交会 move 原 packet，但不会提前复用 V。

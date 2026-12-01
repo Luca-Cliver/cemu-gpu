@@ -1,5 +1,46 @@
 # InstAttention / CEMU 文档导航
 
+**实验分支：FDMFS → 普通 NVMe SSD（只测 Prefill）。** GPU 整序、D2H 到原有 pinned
+packet 后，同步 `pwrite(input, ..., 0)`；FDMFS/iomap/块层仍拆片，PCI NVMe
+驱动为每个最终片段（512 B 片段头 + KV + 对齐填充）分配独立 LBA，发标准
+WRITE。以写完成计时，不执行 SPARF、聚合或 Decode；不发 flush，CQ 不等于断电持久化。
+应用的 SSD 提交器使用 Python `os.pwrite`，不是原 CSD 注册/提交包装器。
+
+1. 无需物理盘的验证：在 CEMU 仓库运行
+   `bash femu-scripts/test-fdmfs-ssd-image.sh /path/to/bzImage /path/to/usr/gen_init_cpio`。
+   内核需内建 FDMFS、PCI NVMe、GPT、devtmpfs、initramfs 和串口控制台；
+   宿主需静态 BusyBox、sgdisk 和本仓库构建的 QEMU。只写一个临时镜像，读回验证每片内容。
+2. 真盘实验只在专用测试机，或直通**独立闲置控制器**的 Guest 上运行。要求配套分支的内核、
+   GPU/vLLM 环境及重编的 `_cemu_client`。先用 `lsblk -o NAME,MODEL,SIZE,LOG-SEC,PARTLABEL,MOUNTPOINTS`
+   核对。由管理员提供**允许覆盖**的独占 GPT 分区，标签为 `CEMU-KV-SCRATCH`；
+   目前要求 PCIe、NSID 1、512 B LBA，无 metadata、非 zoned。不要重命名现有数据分区来绕过检查，
+   不要直通承载共享文件系统的控制器。B32/P512/OPT-13B 一轮净 KV 12.5 GiB，建议至少 16 GiB。
+3. **只对上述已确认的专用分区**，每次实验重新挂载（重新挂载从头覆盖，不是持久文件系统）：
+
+   ```bash
+   mkdir -p /mnt/fdm-ssd
+   mount -t fdmfs_ssd -o scratch /dev/disk/by-partlabel/CEMU-KV-SCRATCH /mnt/fdm-ssd
+   ```
+
+4. 激活已配好的 vLLM 环境并让 `PYTHONPATH` 包含编译输出及本适配层。设
+   `BASE` 为同一批次模拟实验的目录（含 `adapter.json`、`prompt.json`），
+   `MODEL` 为本地完整模型目录，`OUT` 为独立的普通文件系统输出目录。保持相同模型、提示和调度预算：
+
+   ```bash
+   mkdir -p "$OUT"
+   jq '. + {ssd_prefill_input:"/mnt/fdm-ssd/input",runtime_config:null,softmax_ratio_file:null}' \
+       "$BASE/adapter.json" > "$OUT/adapter-ssd.json"
+   CEMU_FDM_IO_MODE=sync CEMU_VLLM_KV_PACK=gpu_prefill python -m vllm_adapter.run \
+       --config "$OUT/adapter-ssd.json" --model "$MODEL" --prompt-token-ids "$BASE/prompt.json" \
+       --max-tokens 1 --max-num-batched-tokens 16384 --profile detailed --output "$OUT/result.json"
+   umount /mnt/fdm-ssd
+   ```
+
+   16384 是 B32/P512 的预算。`generate_start_to_last_pwrite_seconds` 从开始生成计至末包写返回
+   （包含其前面的调度、GPU 计算及 D2H）；`timing.phases.prefill.seconds` 还包括采样；
+   `drain[0].statistics.pwrite_ns` 只累加同步写系统调用。三者不能相加。
+   对照模拟基线时单列 session 初始化、队列限制和时钟，勿把两组结果之差直接归为协议开销。
+
 当前目标是复现论文行为再评估模拟精度，不以吞吐吻合或一次functional PASS代替行为验收。
 
 vLLM / Llama-3.1-8B 的接入设计见

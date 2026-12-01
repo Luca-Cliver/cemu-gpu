@@ -30,6 +30,7 @@ class Config:
     softmax_ratio_file: str | None = None
     read_trace: bool = False
     fixed_batch_size: int | None = None
+    ssd_prefill_input: str | None = None
 
     def __post_init__(self):
         for name in ("request_capacity", "max_tokens", "attention_slots", "top_r",
@@ -168,6 +169,14 @@ class Session:
     def open(self):
         self.check_ready()
         if self.store is not None:
+            return self
+        if self.config.ssd_prefill_input:
+            from .ssd_store import SsdPrefillStore
+            if self.pack_mode != "gpu_prefill" or os.getenv("CEMU_FDM_IO_MODE", "sync") != "sync":
+                raise ValueError("SSD experiment requires synchronous GPU-packed Prefill")
+            self.store = SsdPrefillStore(self.config.ssd_prefill_input, self.layers, self.kv_heads,
+                                         self.head_dim, self.config.max_tokens)
+            self._stack.callback(self.store.close)
             return self
         from cemu_flexgen.cemu_sparf_device import CemuSparfDevice
         from cemu_flexgen.fdm_kvbuffer_store import FDM_KVbuffer

@@ -60,6 +60,9 @@ def main():
     parser.add_argument("--device-timeline", default="/root/cemu-logs/device-timeline.jsonl")
     args = parser.parse_args()
     cfg = Config.load(args.config)
+    ssd = bool(cfg.ssd_prefill_input)
+    if ssd and (args.native or args.max_tokens != 1 or not args.prompt_token_ids):
+        parser.error("SSD measurement needs the CEMU backend, explicit prompts and --max-tokens 1")
     if args.profile == "detailed" and not args.native:
         import _cemu_client
         if getattr(_cemu_client, "IO_PROFILE_VERSION", 0) != 1:
@@ -109,11 +112,11 @@ def main():
     except ValueError as error:
         parser.error(str(error))
     try:
-        guest_clock = configure_guest_clock()
+        guest_clock = ({"selected": "CLOCK_MONOTONIC", "freeze_policy": "no simulated EXEC"}
+                       if ssd else configure_guest_clock())
     except (OSError, RuntimeError) as error:
         parser.error(str(error))
-    print(f"[vllm-clock] {guest_clock['before']} -> hpet; "
-          "Guest timers exclude functional freeze; CUDA events are diagnostic only", flush=True)
+    print(f"[vllm-clock] {guest_clock['selected']}; {guest_clock['freeze_policy']}", flush=True)
     # Bound the compatibility GPU cache instead of consuming all spare VRAM.
     # One null block plus a full maximum prefix per concurrent request.
     block_size = 16
@@ -145,10 +148,11 @@ def main():
         enable_prefix_caching=False, enable_chunked_prefill=False,
         async_scheduling=False, seed=0, **kwargs)
     initialize_seconds = time.perf_counter() - initialize_started
-    verify_guest_clock()
+    if not ssd:
+        verify_guest_clock()
     timeline = Path(args.device_timeline)
     cursor = None
-    if not args.native and args.profile != "off":
+    if not args.native and not ssd and args.profile != "off":
         try:
             stat = timeline.stat()
             cursor = (stat.st_dev, stat.st_ino, stat.st_size)
@@ -157,6 +161,7 @@ def main():
             cursor = (None, None, 0)
         except OSError:
             pass
+    ssd_start_ns = time.monotonic_ns() if ssd else None
     started = time.perf_counter()
     drain = None
     try:
@@ -170,13 +175,24 @@ def main():
             drain = drain_session(llm, failed=sys.exc_info()[0] is not None)
         drain_seconds = time.perf_counter() - drain_started
     generate_and_drain_seconds = time.perf_counter() - started
-    verify_guest_clock()
-    guest_clock["after"] = "hpet"
+    if not ssd:
+        verify_guest_clock()
+        guest_clock["after"] = "hpet"
+    else:
+        stats = drain[0]["statistics"]
+        expected = sum(len(prompt["prompt_token_ids"]) for prompt in prompts) * layers * kv_heads * head_dim * 4
+        if (stats["kv_payload_bytes"] != expected or stats["append_packets"] != layers * len(prompts)
+                or drain[0]["attention_exec_count"]):
+            raise RuntimeError("SSD Prefill byte/packet/EXEC coverage mismatch")
     timing = {"enabled": False}
     if args.profile != "off":
         timing = (llm.collective_rpc("cemu_timing")[0] if args.native else drain[0]["timing"])
+        if ssd:
+            timing["clock"] = "Linux CLOCK_MONOTONIC"
+            timing["semantics"].update(freeze="No modeled device execution or clock freeze",
+                                       cold_start="Includes lazy scratch input setup and pinned buffer allocation")
     device_timing = {"available": False, "reason": "native run or profiling disabled"}
-    if not args.native and args.profile != "off":
+    if not args.native and not ssd and args.profile != "off":
         device_timing = {"available": False, "reason": "device timeline unavailable before generate"}
         if cursor is not None:
             try:
@@ -192,7 +208,7 @@ def main():
             except (OSError, ValueError, KeyError, TypeError) as error:
                 device_timing = {"available": False, "reason": str(error)}
     payload = {
-        "backend": "native" if args.native else "CEMU",
+        "backend": "fdmfs_ssd" if ssd else "native" if args.native else "CEMU",
         "model_directory": str(model),
         "generate_seconds": generate_seconds,
         "initialize_seconds": initialize_seconds,
@@ -214,6 +230,11 @@ def main():
                                   for step in result.outputs[0].logprobs]}
                     for result in results],
     }
+    if ssd:
+        payload["runtime_model"] = "none"
+        payload["device_timing"] = {"available": False, "reason": "standard NVMe write completion only"}
+        payload["generate_start_to_last_pwrite_seconds"] = (
+            stats["last_pwrite_return_monotonic_ns"] - ssd_start_ns) / 1e9
     Path(args.output).write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     print(f"[timing] initialize={initialize_seconds:.3f}s, generate={generate_seconds:.6f}s, "
           f"terminal_drain_rpc={payload['drain_rpc_seconds']:.6f}s")

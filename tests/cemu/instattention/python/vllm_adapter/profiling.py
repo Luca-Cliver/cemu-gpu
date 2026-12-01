@@ -167,7 +167,7 @@ def device_report(records, program, expected):
 def print_timing(report):
     if not report.get("enabled"):
         return
-    print("[timing] Worker steps (Guest HPET, functional freeze excluded; execute + sampling):")
+    print(f"[timing] Worker steps ({report['clock']}; execute + sampling):")
     for name, phase in report["phases"].items():
         print(f"  {name}: {phase['seconds']:.6f}s, {phase['steps']} steps, "
               f"avg {phase['average_step_ms']:.3f} ms/step")

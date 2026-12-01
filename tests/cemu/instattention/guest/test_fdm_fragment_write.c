@@ -32,6 +32,7 @@ typedef int atomic_t;
 struct mutex { bool held; };
 struct fdm_region { int64_t off; size_t size; };
 struct fdmfs_inode {
+    struct fdm_ssd_extent *ssd;
     struct fdm_region *region;
     unsigned region_pins;
     bool region_closing, kv_registered, kv_failed, kv_fragment_draining;
