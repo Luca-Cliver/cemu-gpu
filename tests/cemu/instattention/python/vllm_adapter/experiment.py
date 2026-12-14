@@ -7,6 +7,11 @@ import shutil
 from .model_config import model_geometry
 
 
+def shard_endpoints(count, name):
+    return [dict(fdm_directory=f"/mnt/fdm{index}/{name}", control_path=f"/dev/nvme{index}c3",
+                 namespace_path=f"/dev/ng{index}n3") for index in range(1, count)]
+
+
 def checkpoint_config(model_directory):
     return json.loads((Path(model_directory) / "config.json").read_text())
 

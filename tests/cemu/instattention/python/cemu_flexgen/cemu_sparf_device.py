@@ -1,4 +1,5 @@
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
@@ -305,6 +306,30 @@ class CemuSparfDevice:
             except Exception:
                 self._active = None
                 raise
+
+    @contextmanager
+    def prepared_group_decode(self, *args, **kwargs):
+        with self._lock:
+            request = self._prepare_decode(*args, **kwargs)
+            try:
+                yield request
+            finally:
+                self._active = None
+
+    @staticmethod
+    def execute_prepared_group(pairs):
+        from _cemu_client import execute_attention_group
+
+        clients = []
+        for device, request in pairs:
+            device._require_request(request)
+            if not device.autonomous or request.completed_stages:
+                raise RuntimeError("expected an unexecuted autonomous request on each CSD")
+            clients.append(device._device._require_client())
+        with profile_scope(pairs[0][0].profiler, "decode.execute_wait_wall"):
+            execute_attention_group(SPARF_WORKFLOW_COMMAND, clients, [request.metadata for _, request in pairs])
+        for _, request in pairs:
+            request.completed_stages = len(SPARF_STAGES)
 
     def execute_stage(self, request):
         """Advance exactly one device stage; another slot can progress separately.

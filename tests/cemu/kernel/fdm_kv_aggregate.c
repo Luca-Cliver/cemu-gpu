@@ -1,10 +1,11 @@
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include "cemu_def.h"
 #include "../../../hw/femu/fdm_kv_aggregate.h"
 #include "../../../hw/femu/fdm_kv_layout.h"
-#include "../../../hw/femu/fdm_kv_fragment_aggregate.h"
+#include "fdm_kv_channel.h"
 
 static bool arena_region(uintptr_t base, uint64_t capacity, uint64_t *used,
                          const void *address, uint64_t count, uint64_t width)
@@ -824,11 +825,11 @@ long long fdm_kv_aggregate(struct cemu_args *args)
 static int aggregate_service_loop(const FDMKV_ServiceRuntime *runtime)
 {
     if (!runtime || runtime->version != CEMU_FDM_KV_SERVICE_VERSION ||
-        runtime->bytes != sizeof(*runtime) || !runtime->step || !runtime->relax) {
+        runtime->bytes != sizeof(*runtime) || !runtime->poll || !runtime->relax) {
         return -1;
     }
     for (;;) {
-        FDMKV_ServiceResult result = runtime->step(runtime->opaque);
+        FDMKV_ServiceResult result = runtime->poll(runtime->opaque);
         if (result == FDM_KV_SERVICE_STOP) {
             return 0;
         }
@@ -839,11 +840,129 @@ static int aggregate_service_loop(const FDMKV_ServiceRuntime *runtime)
     }
 }
 
-int fdm_kv_aggregate_service_v2(const FDMKV_ServiceRuntime *runtime)
+int fdm_kv_aggregate_service_v3(const FDMKV_ServiceRuntime *runtime)
 {
 #ifdef KV_BENCH_THREADS
     return bench_service(runtime, aggregate_service_loop);
 #else
     return aggregate_service_loop(runtime);
 #endif
+}
+
+typedef struct AggregateState {
+    FDMKV_Buffer_t *buffer;
+    FDMKV_FragmentProgress *progress;
+    uint32_t cursor;
+    FDMKV_ChannelQueue queue;
+    uint32_t indices[];
+} AggregateState;
+
+static void dispatch_inputs(void *opaque, const FDMKV_InputWindow *inputs)
+{
+    AggregateState *state = opaque;
+    for (uint32_t scanned = 0; scanned < inputs->count; scanned++) {
+        uint32_t index = state->cursor;
+        state->cursor = index + 1 == inputs->count ? 0 : index + 1;
+        uint32_t status = inputs->slots[index].state;
+        if (status != FDM_KV_SLOT_RECEIVED && status != FDM_KV_SLOT_READY) {
+            continue;
+        }
+        FDMKV_ServiceResult result = inputs->try_consume(inputs->opaque, index);
+        if (result == FDM_KV_SERVICE_MORE) {
+            state->cursor = index;
+        }
+        if (result != FDM_KV_SERVICE_SKIP) {
+            return;
+        }
+    }
+}
+
+static long long consume_inline(void *opaque, void *args)
+{
+    AggregateState *state = opaque;
+    return fdm_kv_aggregate_fragment_v1(args, state->progress);
+}
+
+static long long consume_deferred(void *opaque, void *args)
+{
+    AggregateState *state = opaque;
+    return fdm_kv_aggregate_deferred_v1(args, state->progress, &state->queue);
+}
+
+static bool channel_pending(const void *opaque)
+{
+    const AggregateState *state = opaque;
+    return state->queue.first != 0;
+}
+
+static bool transpose_next(void *opaque, const FDMKV_BackgroundRuntime *runtime)
+{
+    AggregateState *state = opaque;
+    FDMKV_Buffer_t *buffer = state->buffer;
+    if (!fdm_kv_transpose_page_v1(buffer, state->progress, &state->queue,
+            state->indices, runtime->set_lock, runtime->opaque)) {
+        return false;
+    }
+    runtime->publish(runtime->opaque, state->indices, buffer->layout.channel_group_pages,
+                     buffer->staged[state->indices[0]].ready == FDM_KV_PAGE_READY);
+    return true;
+}
+
+static bool queue_channel_tails(void *opaque)
+{
+    AggregateState *state = opaque;
+    FDMKV_Buffer_t *buffer = state->buffer;
+    if (state->queue.first) {
+        return false;
+    }
+    const FDMKV_Geometry_t *geometry = &buffer->layout.geometry;
+    for (uint32_t bucket = 0; bucket < buffer->hash_size; bucket++) {
+        for (uint32_t index = buffer->page_hash[bucket]; index; index = buffer->staged[index].hash_next) {
+            FDMKV_StagedPage_t *page = &buffer->staged[index];
+            const FDMKV_Coordinate_t *coord = &page->coordinate;
+            if (!coord->transpose_link) {
+                continue;
+            }
+            uint64_t stream = ((uint64_t)coord->batch * geometry->layers + coord->layer) *
+                              geometry->heads + coord->head;
+            uint64_t accepted = buffer->head_states[stream].accepted;
+            if (coord->kind != FDM_KV_TOKEN_K || coord->token >= accepted ||
+                accepted - coord->token != page->valid_tokens) {
+                return false;
+            }
+            fdm_kv_queue_transpose(buffer, &state->queue, index);
+        }
+    }
+    return true;
+}
+
+bool fdm_kv_aggregate_init_v3(uint32_t version, uint32_t bytes, FDMKV_Operator *ops,
+    FDMKV_Buffer_t *buffer, FDMKV_FragmentProgress *progress)
+{
+    if (version != CEMU_FDM_KV_SERVICE_VERSION || bytes != sizeof(*ops) || !ops ||
+        !buffer || !progress || !buffer->input_slots ||
+        buffer->input_slots > CEMU_FDM_KV_MAX_INPUT_SLOTS) {
+        return false;
+    }
+    const char *setting = getenv("CEMU_FDM_DEFER_CHANNEL_K");
+    bool deferred = setting && !strcmp(setting, "1");
+    uint32_t stripes = deferred ? buffer->layout.channel_group_pages : 0;
+    AggregateState *state = calloc(1, sizeof(*state) + stripes * sizeof(*state->indices));
+    if (!state) {
+        return false;
+    }
+    state->buffer = buffer;
+    state->progress = progress;
+    *ops = (FDMKV_Operator){
+        .state = state,
+        .run = fdm_kv_aggregate_service_v3,
+        .dispatch = dispatch_inputs,
+        .consume = deferred ? consume_deferred : consume_inline,
+        .background_pending = deferred ? channel_pending : NULL,
+        .background_step = deferred ? transpose_next : NULL,
+        .flush = deferred ? queue_channel_tails : NULL,
+        .destroy = free,
+        .token_fallback = deferred,
+    };
+    return true;
 }

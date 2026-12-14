@@ -13,9 +13,10 @@
 
 static void *aggregate_worker(void *opaque);
 
-static void channel_set_lock(void *opaque, bool acquire)
+static void background_set_lock(void *opaque, bool acquire)
 {
-    MemoryNamespace *memory = opaque;
+    FDMKV_Binding_t *binding = opaque;
+    MemoryNamespace *memory = binding->fdm_ns->private;
     if (acquire) {
         g_mutex_lock(&memory->fdm_kv_lock);
     } else {
@@ -23,46 +24,54 @@ static void channel_set_lock(void *opaque, bool acquire)
     }
 }
 
-static void *channel_worker(void *opaque)
+static void background_publish(void *opaque, const uint32_t *pages, uint32_t count,
+                               bool wake_writer)
+{
+    FDMKV_Binding_t *binding = opaque;
+    FDMKV_Buffer_t *buffer = binding->buffer;
+    SsdBackend *backend = binding->fdm_ns->backend;
+    if (backend->cuda_sync) {
+        backend_cuda_mark_host_dirty(backend, buffer, buffer->meta_bytes);
+        for (uint32_t index = 0; index < count; index++) {
+            backend_cuda_mark_host_dirty(backend, fdm_kv_page_data(buffer, pages[index]),
+                                         buffer->layout.geometry.page_bytes);
+        }
+    }
+    if (wake_writer) {
+        fdm_kv_writer_wake(binding);
+    }
+}
+
+static void *background_worker(void *opaque)
 {
     FDMKV_Binding_t *binding = opaque;
     MemoryNamespace *memory = binding->fdm_ns->private;
-    FDMKV_Buffer_t *buffer = binding->buffer;
-    uint32_t *indices = g_new(uint32_t, buffer->layout.channel_group_pages);
+    FDMKV_Operator *ops = &binding->ops;
+    const FDMKV_BackgroundRuntime runtime = {
+        .opaque = binding, .set_lock = background_set_lock, .publish = background_publish,
+    };
     g_mutex_lock(&memory->fdm_kv_lock);
-    while (!binding->aggregate_stop && !fdm_kv_buffer_failed(buffer)) {
-        if (!binding->channel_queue.first) {
-            g_cond_wait(&binding->channel_wake, &memory->fdm_kv_lock);
+    while (!binding->aggregate_stop && !fdm_kv_buffer_failed(binding->buffer)) {
+        if (!ops->background_pending(ops->state)) {
+            g_cond_wait(&binding->background_wake, &memory->fdm_kv_lock);
             continue;
         }
-        if (!binding->transpose_page_fn(buffer, binding->fragment_progress,
-                &binding->channel_queue, indices, channel_set_lock, memory)) {
-            qatomic_set(&buffer->failed, 1);
+        if (!ops->background_step(ops->state, &runtime)) {
+            qatomic_set(&binding->buffer->failed, 1);
             fdm_kv_async_notify_locked(binding);
             break;
         }
-        binding->transposed_pages++;
-        if (binding->fdm_ns->backend->cuda_sync) {
-            backend_cuda_mark_host_dirty(binding->fdm_ns->backend, buffer, buffer->meta_bytes);
-            for (uint32_t stripe = 0; stripe < buffer->layout.channel_group_pages; stripe++) {
-                backend_cuda_mark_host_dirty(binding->fdm_ns->backend,
-                    fdm_kv_page_data(buffer, indices[stripe]), buffer->layout.geometry.page_bytes);
-            }
-        }
-        if (buffer->staged[indices[0]].ready == FDM_KV_PAGE_READY) {
-            fdm_kv_writer_wake(binding);
-        }
+        binding->background_steps++;
     }
     g_mutex_unlock(&memory->fdm_kv_lock);
-    g_free(indices);
     return NULL;
 }
 
-static void join_channel_worker(FDMKV_Binding_t *binding)
+static void join_background_worker(FDMKV_Binding_t *binding)
 {
-    if (binding->channel_worker) {
-        g_thread_join(binding->channel_worker);
-        binding->channel_worker = NULL;
+    if (binding->background_worker) {
+        g_thread_join(binding->background_worker);
+        binding->background_worker = NULL;
     }
 }
 
@@ -166,20 +175,9 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
     if (ctrl->native_inflight) {
         return NVME_CMD_SEQ_ERROR;
     }
-    FDMKV_ServiceFunction service_fn = dlsym(program->shared_lib.so_handle, "fdm_kv_aggregate_service_v2");
-    FDMKV_FragmentFunction fragment_fn = dlsym(program->shared_lib.so_handle,
-        bank_write ? "fdm_kv_aggregate_bank_fragment_v1" : "fdm_kv_aggregate_fragment_v1");
-    FDMKV_DeferredFragment deferred = NULL;
-    FDMKV_TransposePage transpose = NULL;
-    if (!g_strcmp0(g_getenv("CEMU_FDM_DEFER_CHANNEL_K"), "1")) {
-        deferred = dlsym(program->shared_lib.so_handle, "fdm_kv_aggregate_deferred_v1");
-        transpose = dlsym(program->shared_lib.so_handle, "fdm_kv_transpose_page_v1");
-        if (!deferred || !transpose) {
-            femu_err("Deferred channel K requires a matching fdm_kv_aggregate.so\n");
-            return NVME_INVALID_PROGRAM_DATA;
-        }
-    }
-    if (!service_fn || !fragment_fn) {
+    FDMKV_OperatorInit init = dlsym(program->shared_lib.so_handle, "fdm_kv_aggregate_init_v3");
+    if (!init) {
+        femu_err("FDM KV requires a matching v3 aggregation module\n");
         return NVME_INVALID_PROGRAM_DATA;
     }
     if (mrs->in_use || mrs->fdm_kv_binding) {
@@ -274,8 +272,6 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
     binding->fdm_ns = meta_ns;
     binding->mrs = mrs;
     binding->aggregate_program = program;
-    binding->aggregate_service_fn = service_fn;
-    binding->aggregate_fragment_fn = fragment_fn;
     binding->fragment_completion_policy = fragment_completion;
     binding->input_sb = mrs->mr[CEMU_FDM_KV_DATA_MR].sb;
     binding->input_bytes = le64_to_cpu(wire->input_bytes);
@@ -290,7 +286,15 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
     }
     QTAILQ_INIT(&binding->ingress_requests);
     binding->ingress_command_capacity = fragment_commands;
-    if (!fdm_kv_writer_create(binding)) {
+    FDMKV_Operator *ops = &binding->ops;
+    bool initialized = init(CEMU_FDM_KV_SERVICE_VERSION, sizeof(*ops), ops,
+                            binding->buffer, binding->fragment_progress);
+    bool valid = initialized && ops->run && ops->dispatch && ops->consume && ops->destroy &&
+                 (ops->background_pending != NULL) == (ops->background_step != NULL);
+    if (!valid || !fdm_kv_writer_create(binding)) {
+        if (initialized && ops->destroy) {
+            ops->destroy(ops->state);
+        }
         binding->buffer->initialized = 0;
         backend_cuda_mark_host_dirty(meta_ns->backend, params.meta_addr, params.meta_bytes);
         free_slot_tasks(binding);
@@ -299,7 +303,7 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
         g_free(binding);
         g_mutex_unlock(&fdm_state->fdm_kv_lock);
         g_rw_lock_writer_unlock(&fdm_state->fdm_kv_binding_lock);
-        return NVME_INTERNAL_DEV_ERROR | NVME_DNR;
+        return valid ? NVME_INTERNAL_DEV_ERROR | NVME_DNR : NVME_INVALID_PROGRAM_DATA;
     }
     mrs->in_use = 1;
     mrs->fdm_kv_binding = binding;
@@ -318,11 +322,9 @@ uint16_t fdm_kv_bind(NvmeNamespace *compute_ns, MemoryRangeSet *mrs,
     ctrl->fdm_kv_bindings = g_list_prepend(ctrl->fdm_kv_bindings, binding);
     qatomic_inc(&program->jobs_running);
     qatomic_inc(&program->fdm_kv_users);
-    g_cond_init(&binding->channel_wake);
-    binding->deferred_fragment_fn = deferred;
-    binding->transpose_page_fn = transpose;
-    if (deferred) {
-        binding->channel_worker = g_thread_new("fdm-channel-k", channel_worker, binding);
+    g_cond_init(&binding->background_wake);
+    if (ops->background_step) {
+        binding->background_worker = g_thread_new("fdm-kv-bg", background_worker, binding);
     }
     binding->aggregate_worker = g_thread_new("fdm-kv-aggregate", aggregate_worker, binding);
     for (uint32_t index = 0; index < binding->buffer->segment_count; index++) {
@@ -373,7 +375,7 @@ static bool unbind_buffer(MemoryRangeSet *mrs, bool cancel)
         return false;
     }
     qatomic_set(&binding->aggregate_stop, true);
-    g_cond_signal(&binding->channel_wake);
+    g_cond_signal(&binding->background_wake);
     g_cond_broadcast(&binding->aggregate_wake);
     fdm_kv_writer_request_stop(binding);
     g_mutex_unlock(&fdm_state->fdm_kv_lock);
@@ -381,10 +383,11 @@ static bool unbind_buffer(MemoryRangeSet *mrs, bool cancel)
         g_thread_join(binding->aggregate_worker);
         binding->aggregate_worker = NULL;
     }
-    join_channel_worker(binding);
+    join_background_worker(binding);
     fdm_kv_writer_join(binding);
     g_mutex_lock(&fdm_state->fdm_kv_lock);
     fdm_kv_writer_free(binding);
+    binding->ops.destroy(binding->ops.state);
     if (cancel || !binding->buffer->sealed || fdm_kv_buffer_failed(binding->buffer)) {
         nvm_state->finished_experiment = (CemuKvIdentity){0};
     }
@@ -407,11 +410,11 @@ static bool unbind_buffer(MemoryRangeSet *mrs, bool cancel)
                  binding->aggregate_calls, binding->aggregate_host_ns);
     }
     g_assert(!binding->waiting_attention);
-    if (binding->deferred_fragment_fn) {
+    if (binding->ops.token_fallback) {
         femu_log("FDM KV deferred channel K: pages=%" PRIu64 ", fallback_bytes=%" PRIu64 "\n",
-                 binding->transposed_pages, binding->channel_fallback_bytes);
+                 binding->background_steps, binding->channel_fallback_bytes);
     }
-    g_cond_clear(&binding->channel_wake);
+    g_cond_clear(&binding->background_wake);
     free_slot_tasks(binding);
     g_cond_clear(&binding->aggregate_wake);
     g_mutex_clear(&binding->fragment_rx_lock);
@@ -462,10 +465,10 @@ static void *aggregate_worker(void *opaque)
         .version = CEMU_FDM_KV_SERVICE_VERSION,
         .bytes = sizeof(runtime),
         .opaque = binding,
-        .step = aggregate_service_step,
+        .poll = aggregate_service_step,
         .relax = aggregate_service_relax,
     };
-    int status = binding->aggregate_service_fn(&runtime);
+    int status = binding->ops.run(&runtime);
     g_mutex_lock(&memory->fdm_kv_lock);
     g_mutex_lock(&binding->fragment_rx_lock);
     if (status || !binding->aggregate_stop) {
@@ -503,13 +506,13 @@ void fdm_kv_aggregators_stop(FemuCtrl *ctrl)
         MemoryNamespace *memory = binding->fdm_ns->private;
         g_mutex_lock(&memory->fdm_kv_lock);
         qatomic_set(&binding->aggregate_stop, true);
-        g_cond_signal(&binding->channel_wake);
+        g_cond_signal(&binding->background_wake);
         g_cond_broadcast(&binding->aggregate_wake);
         g_mutex_unlock(&memory->fdm_kv_lock);
     }
     for (GList *entry = ctrl->fdm_kv_bindings; entry; entry = entry->next) {
         FDMKV_Binding_t *binding = entry->data;
-        join_channel_worker(binding);
+        join_background_worker(binding);
         if (binding->aggregate_worker) {
             g_thread_join(binding->aggregate_worker);
             binding->aggregate_worker = NULL;

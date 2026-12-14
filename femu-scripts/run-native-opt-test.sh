@@ -217,6 +217,14 @@ case "$profile" in
     *) echo "Unsupported CEMU_NATIVE_PROFILE: $profile" >&2; exit 1 ;;
 esac
 config=${CEMU_NATIVE_CONFIG:-$config}
+csds=${CEMU_VLLM_CSDS:-1}
+case "$csds" in
+    1) ;;
+    2|4) [[ -n "${CEMU_NATIVE_VLLM_ROOT:-}" && ( "$profile" == smoke ||
+           ( "$profile" == b16-p1024-d16 && "$model" == OPT-13B ) ) ]] ||
+           { echo 'Multiple CSDs require vLLM smoke or the OPT-13B B32 performance experiment.' >&2; exit 1; } ;;
+    *) echo 'CEMU_VLLM_CSDS must be 1, 2 or 4.' >&2; exit 1 ;;
+esac
 if [[ "$profile" == b8-p1024-d16 ]]; then
     echo 'B8 FDM: namespace=16 GiB; the Guest sizes metadata, data MRs and fragment slots.' >&2
 fi
@@ -231,7 +239,7 @@ if [[ "$dry_run" == 1 ]]; then
         exit 1
     fi
     printf '%s\n' "model=$model" "profile=$profile" "device_config=$config" \
-        "guest_memory=$memory" "guest_vcpus=$vcpus" "fdm_fragment_copy_only=$fragment_copy_only" \
+        "guest_memory=$memory" "guest_vcpus=$vcpus" "csds=$csds" "fdm_fragment_copy_only=$fragment_copy_only" \
         "native_buffer_budget=$buffer_budget" "native_page_limit=$page_limit" \
         "native_kv_placement=$kv_placement" "nvm_backend=file" \
         "fdm_async_aggregate=$async_aggregate" "fdm_aggregate_mode=$aggregate_mode"
@@ -346,7 +354,7 @@ if [[ "$timeline" == 1 ]]; then
     timeline_path=$directory/guest-logs/device-timeline.jsonl
 fi
 printf '%s\n' "csd_target=$csd_target" "program=$operator" "profile=$profile" "model=$model" \
-    "guest_memory=$memory" "guest_vcpus=$vcpus" "native_buffer_budget=$buffer_budget" "native_page_limit=$page_limit" \
+    "guest_memory=$memory" "guest_vcpus=$vcpus" "csds=$csds" "native_buffer_budget=$buffer_budget" "native_page_limit=$page_limit" \
     "timeline=$timeline_path" "fdm_io_trace=$io_trace_path" "fdm_async_aggregate=$async_aggregate" "read_diagnostics=$read_diagnostics" "device_init_order=$device_init_order" \
     "native_kv_placement=$kv_placement" "sparf_async_begin=$async_begin" \
     "fdm_aggregate_mode=$aggregate_mode" \
@@ -391,6 +399,27 @@ echo 'Shutdown: poweroff in normal mode; sync; /sbin/poweroff -f in rescue mode.
 femu_device="femu,ftl_mode=instattention,config_file=$config,nvm_backend_file=$directory/nvm.img,native_kv_buffer_budget=$buffer_budget,native_kv_page_limit=$page_limit,native_kv_placement=$kv_placement"
 vfio_device="vfio-pci,host=$gpu,id=guestgpu0"
 femu_device+=",fdm_fragment_copy_only=$fragment_copy_only"
+extra_csd=()
+if (( csds > 1 )); then
+    names=(a b c d)
+    python3 - "$config" "$csds" <<'PY'
+import json, sys
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[1]).read_text())
+base = Path(sys.argv[1])
+for index, suffix in enumerate("abcd"[:int(sys.argv[2])]):
+    config["parameters"]["serial"] = f"kv-vllm-{suffix}"
+    (base.with_name(f"device-{suffix}.json") if index else base).write_text(json.dumps(config, indent=2) + "\n")
+PY
+    cp -- "$config" "$directory/guest-logs/device-config.json"
+    for ((index=1; index<csds; index++)); do
+        suffix=${names[index]}
+        cp -- "$directory/device-$suffix.json" "$directory/guest-logs/"
+        device="femu,ftl_mode=instattention,config_file=$directory/device-$suffix.json,nvm_backend_file=$directory/nvm-$suffix.img"
+        extra_csd+=(-device "$device,native_kv_buffer_budget=$buffer_budget,native_kv_page_limit=$page_limit,native_kv_placement=$kv_placement,fdm_fragment_copy_only=$fragment_copy_only")
+    done
+fi
 early_device=$vfio_device
 late_device=$femu_device
 if [[ "$device_init_order" == femu-first ]]; then
@@ -408,6 +437,7 @@ env "${cuda_env[@]}" CEMU_COMPUTE_LOG=progress CEMU_COMPUTE_LOG_INTERVAL=1000 \
     -machine q35,accel=kvm -global q35-pcihost.pci-hole64-size=256G \
     -cpu host -smp "$vcpus" -m "$memory" \
     -device "$early_device" \
+    "${extra_csd[@]}" \
     -kernel "$kernel" -initrd "$initrd" \
     -drive "file=$os_image,if=virtio,format=qcow2" \
     -device "$late_device" \

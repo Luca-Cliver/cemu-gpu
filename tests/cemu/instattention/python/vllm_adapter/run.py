@@ -91,6 +91,8 @@ def main():
     hf = json.loads((model / "config.json").read_text())
     try:
         layers, heads, kv_heads, head_dim, _scale = model_geometry(hf)
+        if kv_heads % cfg.csd_count:
+            raise ValueError(f"{kv_heads} KV heads cannot be split evenly over {cfg.csd_count} CSDs")
         runtime_model = load_runtime(cfg)
         if runtime_model is not None:
             if not args.prompt_token_ids:
@@ -105,7 +107,8 @@ def main():
                 raise ValueError("runtime experiment requires a token budget covering the whole Prefill batch")
             if args.max_tokens > 1:
                 runtime_model.softmax_ratios.require_sparf(
-                    len(prompts), heads, prompt_length, args.max_tokens - 1, cfg.compression_ratio)
+                    len(prompts), heads // cfg.csd_count, prompt_length,
+                    args.max_tokens - 1, cfg.compression_ratio)
     except ValueError as error:
         parser.error(str(error))
     try:
@@ -176,7 +179,9 @@ def main():
     if args.profile != "off":
         timing = (llm.collective_rpc("cemu_timing")[0] if args.native else drain[0]["timing"])
     device_timing = {"available": False, "reason": "native run or profiling disabled"}
-    if not args.native and args.profile != "off":
+    if cfg.peers and not args.native:
+        device_timing = {"available": False, "reason": "multiple CSDs; no combined device timeline"}
+    elif not args.native and args.profile != "off":
         device_timing = {"available": False, "reason": "device timeline unavailable before generate"}
         if cursor is not None:
             try:

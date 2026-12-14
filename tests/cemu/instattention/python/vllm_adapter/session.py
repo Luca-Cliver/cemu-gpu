@@ -30,8 +30,32 @@ class Config:
     softmax_ratio_file: str | None = None
     read_trace: bool = False
     fixed_batch_size: int | None = None
+    second_csd: dict | None = None
+    additional_csds: list[dict] | tuple[dict, ...] = ()
+
+    @property
+    def peers(self):
+        return (self.second_csd,) if self.second_csd is not None else self.additional_csds
+
+    @property
+    def csd_count(self):
+        return 1 + len(self.peers)
 
     def __post_init__(self):
+        if (not isinstance(self.additional_csds, (list, tuple)) or
+                (self.additional_csds and self.second_csd is not None) or self.csd_count not in (1, 2, 4)):
+            raise ValueError("configure one, two or four CSDs using one endpoint format")
+        fields = {"fdm_directory", "control_path", "namespace_path"}
+        seen = {field: {Path(getattr(self, field)).resolve()} for field in fields}
+        for endpoint in self.peers:
+            if (not isinstance(endpoint, dict) or endpoint.keys() != fields or
+                    not all(isinstance(value, str) and Path(value).is_absolute() for value in endpoint.values())):
+                raise ValueError("CSD endpoints require absolute FDM/control/namespace paths")
+            for field in fields:
+                path = Path(endpoint[field]).resolve()
+                if path in seen[field]:
+                    raise ValueError("duplicate CSD endpoint")
+                seen[field].add(path)
         for name in ("request_capacity", "max_tokens", "attention_slots", "top_r",
                      "compression_ratio", "channels_per_page", "meta_bytes",
                      "data_bytes", "batch_pages"):
@@ -239,9 +263,13 @@ class Session:
             rows.append((item.slot, item.start))
         stream = self.stream_base(work[0]) + layer * self.kv_heads
         packed_shape = (1, count * self.kv_heads, self.head_dim)
-        with profile_scope(self.profiler, "decode.append_wall"):
-            self.store.append_batch(stream, work[0].start, keys.reshape(packed_shape),
-                                    values.reshape(packed_shape), decode_rows=rows)
+        try:
+            with profile_scope(self.profiler, "decode.append_wall"):
+                self.store.append_batch(stream, work[0].start, keys.reshape(packed_shape),
+                                        values.reshape(packed_shape), decode_rows=rows)
+        except BaseException as error:
+            self.failure = error
+            raise
         totals = self._ordered_sums(work, layer)
         if totals is None:
             for index, item in enumerate(work):
@@ -276,7 +304,14 @@ class Session:
         if self._counts.get(identity, 0) != work.start:
             raise ValueError("duplicate or noncontiguous CEMU append")
         shape = (work.count, self.kv_heads, self.head_dim)
-        if keys.shape != shape or values.shape != shape or keys.dtype != np.float16 or values.dtype != np.float16:
+        if isinstance(prepared, tuple) and self.config.peers:
+            arrays = (*keys, *values)
+            valid = (len(keys) == len(values) == len(prepared) == self.config.csd_count and
+                     all(part.shape == (work.count, self.kv_heads // self.config.csd_count, self.head_dim)
+                         and part.dtype == np.float16 for part in arrays))
+        else:
+            valid = keys.shape == values.shape == shape and keys.dtype == values.dtype == np.float16
+        if not valid:
             raise ValueError("CEMU expects FP16 K/V [tokens,kv_heads,head_dim]")
         try:
             phase = "prefill" if work.prefill else "decode"
@@ -299,14 +334,19 @@ class Session:
         try:
             with profile_scope(self.profiler, phase + ".value_sum_wall"):
                 if identity not in self._sums:
+                    total = None
                     if self._batch_mean:
                         if layer not in self._layer_sums:
                             self._layer_sums[layer] = np.empty(self._means.shape, dtype=np.float64)
                         total = self._layer_sums[layer][work.slot]
-                        values.sum(axis=0, dtype=np.float64, out=total)
-                        self._sums[identity] = total
+                    if isinstance(values, tuple):
+                        if total is None:
+                            total = np.empty((self.kv_heads, self.head_dim), dtype=np.float64)
+                        for shard, target in zip(values, np.split(total, len(values)), strict=True):
+                            shard.sum(axis=0, dtype=np.float64, out=target)
                     else:
-                        self._sums[identity] = values.sum(axis=0, dtype=np.float64)
+                        total = values.sum(axis=0, dtype=np.float64, out=total)
+                    self._sums[identity] = total
                 else:
                     total = self._sums[identity]
                     increment = values[0] if work.count == 1 else values.sum(axis=0, dtype=np.float64)

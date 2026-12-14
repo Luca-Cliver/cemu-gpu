@@ -67,6 +67,8 @@ public:
     void poll_writes();
     void drain_writes();
     void enable_async_attention();
+    static void execute_attention_group(std::uint64_t opcode,
+        const std::vector<CemuClient *> &clients, std::vector<std::vector<std::uint8_t>> payloads);
     void write_kv_packet(const void *header, std::size_t header_bytes, PackedKv packet,
                          IoProfile *profile = nullptr);
 

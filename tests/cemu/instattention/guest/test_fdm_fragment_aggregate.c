@@ -2,6 +2,7 @@
 #include "hw/femu/fdm_kv_buffer.h"
 #include "hw/femu/fdm_kv_receive.h"
 #include "tests/cemu/kernel/cemu_def.h"
+#include "tests/cemu/kernel/fdm_kv_channel.h"
 #include <dlfcn.h>
 #undef assert
 #include <assert.h>
@@ -544,9 +545,9 @@ int main(int argc, char **argv)
     }
     assert(library);
     if (argc == 3) {
-        FDMKV_ServiceFunction service = dlsym(library, "fdm_kv_aggregate_service_v2");
+        FDMKV_ServiceFunction service = dlsym(library, "fdm_kv_aggregate_service_v3");
         FDMKV_ServiceRuntime runtime = {.version = CEMU_FDM_KV_SERVICE_VERSION, .bytes = sizeof(runtime),
-            .opaque = library, .step = check_copy_round, .relax = unexpected_relax};
+            .opaque = library, .poll = check_copy_round, .relax = unexpected_relax};
         assert(service && service(&runtime) == 0);
         dlclose(library);
         return 0;

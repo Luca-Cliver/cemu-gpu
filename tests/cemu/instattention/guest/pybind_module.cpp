@@ -7,8 +7,10 @@
 #include <dlfcn.h>
 #include <chrono>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <type_traits>
+#include <tuple>
 #include <vector>
 
 #include <pybind11/numpy.h>
@@ -136,6 +138,24 @@ std::vector<std::uint8_t> copy_python_buffer(const py::buffer &buffer)
 
 PYBIND11_MODULE(_cemu_client, module)
 {
+    module.def("execute_attention_group", [](std::uint64_t opcode, std::vector<CemuClient *> clients,
+                                              const std::vector<py::buffer> &buffers) {
+        std::vector<std::vector<std::uint8_t>> payloads;
+        for (const auto &buffer : buffers) payloads.push_back(copy_python_buffer(buffer));
+        py::gil_scoped_release release;
+        CemuClient::execute_attention_group(opcode, clients, std::move(payloads));
+    });
+    module.def("write_kv_shards_serial", [](std::vector<std::tuple<CemuClient *, std::string, PackedKv>> commands) {
+        if (commands.size() != 2 && commands.size() != 4)
+            throw std::invalid_argument("expected two or four KV clients");
+        std::set<CemuClient *> unique;
+        for (const auto &entry : commands)
+            if (!std::get<0>(entry) || !unique.insert(std::get<0>(entry)).second)
+                throw std::invalid_argument("expected distinct KV clients");
+        py::gil_scoped_release release;
+        for (auto &[client, header, packet] : commands)
+            client->write_kv_packet(header.data(), header.size(), std::move(packet));
+    });
     module.doc() = "Guest-side Python bindings for CEMU computational-storage commands";
     module.attr("IO_PROFILE_VERSION") = 1;
     module.attr("URING_DEPTH") = cemu::instattention::kUringDepth;

@@ -19,6 +19,7 @@
 #include <linux/nvme_ioctl.h>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -841,6 +842,61 @@ void CemuClient::poll_writes()
 {
     if (kv_writes_) kv_writes_->queue.reap();
     if (async_attention_) async_attention_->queue.reap();
+}
+
+void CemuClient::execute_attention_group(std::uint64_t opcode,
+    const std::vector<CemuClient *> &clients, std::vector<std::vector<std::uint8_t>> payloads)
+{
+    std::set<CemuClient *> unique(clients.begin(), clients.end());
+    if (!use_io_uring() || (clients.size() != 2 && clients.size() != 4) ||
+        clients.size() != payloads.size() || unique.size() != clients.size() || unique.count(nullptr))
+        throw std::invalid_argument("expected two or four distinct io_uring Attention clients");
+    std::vector<UringNvmeRequest> requests;
+    requests.reserve(clients.size());
+    std::exception_ptr failure;
+    try {
+        for (std::size_t index = 0; index < clients.size(); ++index) {
+            auto *client = clients[index];
+            client->ensure_program_active();
+            client->ensure_memory_ranges_created();
+            const auto &state = client->async_attention_;
+            if (!state || state->failed || state->submitted != 3 || state->generation == UINT64_MAX ||
+                payloads[index].empty() || payloads[index].size() > UINT32_MAX)
+                throw std::logic_error("group EXEC requires a valid generation, Q, mean and metadata");
+        }
+        for (auto *client : clients) client->drain_writes();
+        for (std::size_t index = 0; index < clients.size(); ++index) {
+            auto *client = clients[index];
+            auto &payload = payloads[index];
+            nvme_passthru_cmd command{};
+            prep_nvme_passthru_program_execute(&command, opcode, client->async_attention_->generation,
+                client->program_id_, client->memory_range_set_id_, 0, 0, 0, 0, payload.data(),
+                static_cast<std::uint32_t>(payload.size()));
+            requests.push_back(uring_submit_nvme(client->namespace_fd_, command, std::move(payload)));
+        }
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    for (const auto &request : requests) {
+        try {
+            auto status = request.result().status;
+            if (status) throw std::runtime_error("group EXEC: NVMe status " + std::to_string(status));
+        } catch (...) {
+            if (!failure) failure = std::current_exception();
+        }
+    }
+    for (auto *client : clients) {
+        if (auto &state = client->async_attention_) {
+            if (failure) {
+                state->failed = true;
+                try { state->queue.drain(); } catch (...) {}
+            } else {
+                ++state->generation;
+                state->submitted = 0;
+            }
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
 }
 
 void CemuClient::drain_writes()

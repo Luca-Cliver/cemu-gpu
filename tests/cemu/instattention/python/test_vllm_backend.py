@@ -25,6 +25,42 @@ class BackendContractTest(unittest.TestCase):
     kv_heads = 2
     layer_name = "model.layers.0.self_attn.attn"
 
+    def test_dual_prefill_one_logical_append_per_request(self):
+        self.check_sharded_prefill(2)
+
+    def check_sharded_prefill(self, count):
+        from dataclasses import replace
+        from vllm_adapter.prefill_pack import PrefillPacketPacker
+        from _cemu_client import KvPacketPool
+
+        def cpu_pool(packer, slots):
+            packer.pool = KvPacketPool(slots)
+            packer.scratch = None
+
+        session = self.r.session
+        from vllm_adapter.experiment import shard_endpoints
+        peers = shard_endpoints(count, "test")
+        session.config = replace(session.config, **({"second_csd": peers[0]} if count == 2 else {"additional_csds": peers}))
+        session.pack_mode = "gpu_prefill"
+        session.store.append_batch = Mock()
+        session.store.client_queue_depth = 1
+        work = session.plan(["a", "b"], [0, 0], [2, 3], [2, 3])
+        with patch.object(PrefillPacketPacker, "__init__", cpu_pool):
+            _, keys, values, _ = self.forward(work)
+        calls = session.store.append_batch.call_args_list
+        self.assertEqual(len(calls), len(work))
+        for item, call in zip(work, calls, strict=True):
+            section = slice(item.offset, item.offset + item.count)
+            width = self.kv_heads // count
+            self.assertEqual(len(call.kwargs["prepared"]), count)
+            for index, packet in enumerate(call.kwargs["prepared"]):
+                packed = packet.payload_view().view("float16").reshape(2, width, item.count, 128)
+                expected = torch.stack([array[section, index * width:(index + 1) * width].transpose(0, 1)
+                                        for array in (keys, values)])
+                np.testing.assert_array_equal(packed, expected.numpy())
+            np.testing.assert_array_equal(session._sums[item.slot, 0],
+                                          values[section].numpy().sum(axis=0, dtype=np.float64))
+
     def test_interval_context_tracks_reordered_batch_and_layer(self):
         with tempfile.TemporaryDirectory() as directory:
             profiler = PhaseProfiler(stack=True)
@@ -251,6 +287,9 @@ class BackendContractTest(unittest.TestCase):
 
 
 class OptBackendContractTest(BackendContractTest):
+    def test_quad_prefill_one_logical_append_per_request(self):
+        self.check_sharded_prefill(4)
+
     kv_heads = 4  # OPT MHA, instead of Llama GQA.
     layer_name = "model.decoder.layers.0.self_attn.attn"
 

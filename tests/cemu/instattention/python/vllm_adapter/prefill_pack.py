@@ -36,3 +36,20 @@ class PrefillPacketPacker:
             torch.cuda.current_stream(key.device).synchronize()
             raise
         return views
+
+
+class DualPrefillPacketPacker:
+    def __init__(self, slots, count=2):
+        self.packers = [PrefillPacketPacker(slots) for _ in range(count)]
+
+    def enqueue(self, work, key, value, detailed):
+        shards = []
+        try:
+            count = len(self.packers)
+            for packer, keys, values in zip(self.packers, key.chunk(count, dim=1),
+                                            value.chunk(count, dim=1), strict=True):
+                shards.append(packer.enqueue(work, keys, values, detailed))
+            return [tuple(zip(*pair)) for pair in zip(*shards, strict=True)]
+        except BaseException:
+            torch.cuda.current_stream(key.device).synchronize()
+            raise

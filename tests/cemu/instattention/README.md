@@ -2,6 +2,9 @@
 
 当前目标是复现论文行为再评估模拟精度，不以吞吐吻合或一次functional PASS代替行为验收。
 
+单盘软件全流程的复现命令、阶段计时和原始 trace 索引见
+[OPT-13B B32/P512：QEMU 单 CSD 同步/异步复测（2026-12-09）](QEMU_SINGLE_CSD_B32_RETEST_2026-12-09.md)。
+
 vLLM / Llama-3.1-8B 的接入设计见
 [vLLM 接入设计与实施边界](../../../docs/cemu/VLLM_INSTATTENTION_INTEGRATION.md)
 和 [首版适配器安装与测试](python/vllm_adapter/README.md)
@@ -13,6 +16,89 @@ vLLM / Llama-3.1-8B 的接入设计见
 [串行时序图与时间标记](NATIVE_SERIAL_SEQUENCE.md)（含 Prefill、单层 Decode、父 Execute 内部）。
 物理硬件阶段、作者 NVMeVirt 模拟的已知边界、当前 CEMU 实现的逐项对应见
 [物理阶段对应表](PHYSICAL_STAGE_MAPPING.md)。
+
+## 双 CSD 按 head 分片冒烟（同步，不跑 vLLM）
+
+Host 在工作区根目录运行（使用现有 Guest 镜像的临时 overlay，不直通 GPU 或真实盘）：
+
+```bash
+make -C CEMU/tests/cemu/kernel ../build/fdm_kv_aggregate.so ../build/sparf_attention.so
+bash CEMU/femu-scripts/run-dual-csd-kv-smoke.sh
+```
+
+默认使用 KVM；无 KVM 可指定 `CEMU_DUAL_ACCEL=tcg`。可用 `CEMU_NATIVE_TEST_PARENT` 指定输出盘。
+Guest 到 root shell 后手动执行：
+
+```bash
+mkdir -p /root/CEMU
+mountpoint -q /root/CEMU || mount -t 9p -o ro,trans=virtio,version=9p2000.L cemusrc /root/CEMU
+bash /root/CEMU/femu-scripts/dual-csd-kv-guest-test.sh
+```
+
+一层、一条序列、两个独立控制器，各有 FDMFS、NVM、计算命名空间和一组 input slots。
+应用把 40 个 head 分成两组 20 个，先后写 A/B；只写 A 时检查 B 的前缀仍为零。
+对两个控制器分别执行 SPARF，按全局 head 顺序拼接，与未分片的 NumPy 参考输出比较。
+释放 A 后再向 B 追加第 17 个 token、执行并校验，最后独立 drain/release B。
+此测试只验功能隔离，不测并行吞吐、GPU 打包或完整模型。控制台和设备槽事件分别留在
+Host 本轮目录的 `console.log` 和 `slots.jsonl`。结束时在 Guest 执行 `sync; poweroff -f`。
+
+## vLLM 双盘串行正确性（GPU）
+
+使用既有 GPU Guest、已安装的匹配模块和本地 OPT-13B；先关掉占用同一镜像/GPU 的 VM。
+Host 在工作区根目录执行：
+
+```bash
+sudo env CEMU_VLLM_CSDS=2 CEMU_VLLM_MODEL=OPT-13B CEMU_VLLM_TEST_PROFILE=smoke \
+    CEMU_NATIVE_KERNEL="$PWD/linux-cemu/arch/x86/boot/bzImage" \
+    CEMU_NATIVE_TEST_PARENT=/data/lihan/cemu-dual-vllm bash CEMU/femu-scripts/run-vllm-opt-test.sh
+```
+
+Guest 以 root 手动执行：
+
+```bash
+mkdir -p /root/CEMU
+mountpoint -q /root/CEMU || mount -t 9p -o ro,trans=virtio,version=9p2000.L cemusrc /root/CEMU
+bash /root/CEMU/femu-scripts/vllm-opt-guest-test.sh
+```
+
+同一 VM 内依次运行单盘和双盘 CEMU（同一模型、两条 8-token 输入、各生成 4 个 token）。
+Prefill 按 head 分片在 GPU 打包，Decode 按层合并所有行；每个逻辑 APPEND 通过一次 C++
+调用顺序写两个 FDM 文件，不插入额外的聚合等待。每盘独立执行 SPARF，将结果写回全局
+head 顺序后才返回。检查每盘的 APPEND/累计 head-token、层 EXEC 数、独立释放以及两个结果的
+逐请求 greedy token 一致性。结果保存在本轮 `guest-logs` 下的 `single.json` 和 `dual.json`。
+不指定 `CEMU_VLLM_CSDS` 仍使用原单盘路径；上面的 smoke 不使用时延标定，不用于吞吐评估。
+
+## OPT-13B B32/P512/D16 串行双盘性能对照
+
+关掉使用同一 Guest 镜像的 VM 后，在 Host 工作区执行
+`sudo bash CEMU/femu-scripts/dual-b32-perf.sh host`。镜像与日志默认写入
+`/data/lihan/cemu-dual-vllm`。Guest 登录后按上节挂载 `/root/CEMU`，
+运行 `bash /root/CEMU/femu-scripts/dual-b32-perf.sh guest`。
+在同一 VM 内先跑单盘再跑双盘，均同步写、同步 EXEC、按层合并 Decode。
+总 KV 暂存预算基本不变，双盘各用一半；同一 GPU Softmax 标定表覆盖
+1280 和 640 个向量（B32 × 每盘 40 或 20 个 head），用本盘 head 数估算算子时间。
+每轮 1 次 Prefill、16 次 Decode，逐盘检查 1280/640 次应用 APPEND、640 次 EXEC、
+drain 和 release，比较全部 32 条输入的 17 个输出 token。结果为同轮目录的
+`single.json`、`dual.json`、`driver.log`；Guest 阶段计时仅扣一次 session.open，
+初始化和 drain 分列。此实验不是异步双盘加速测试，也不合并两个控制器的设备时间线。
+
+同一 Guest 在上一轮成功 drain/release 后执行
+`bash /root/CEMU/femu-scripts/dual-b32-perf.sh guest-group`，对比双盘串行和双盘 io_uring 阶段屏障。
+Prefill 的一批是同一层同一序列的两个 head 分片，Decode 的一批是同一步同一层的两个合包。
+每批 APPEND 都先提交两盘，再收齐 CQE；沿用异步设备策略，CQE 表示片段已消费，
+比串行写的“已接收”更强。两盘 Q/mean 写完，再分别提交两个 EXEC，全部成功完成
+后才依次读回输出、拼 head、继续模型。提交不要求同一个系统调用，不跨层流水。
+
+## 四盘 OPT-13B（复用双盘入口）
+
+Host 在上述 GPU smoke 启动命令中将 `CEMU_VLLM_CSDS=2` 改成 `4`；Guest 命令不变。
+单盘与四盘逐条对照 token，四盘结果为 `quad.json`。无需改内核或重编 QEMU。
+OPT-13B 的 40 个 head 按编号连续分给四个独立控制器，每盘 10 个；拼接顺序与分片顺序一致。
+
+跑 B32/P512/D16 时，在 Host 用 `sudo env CEMU_VLLM_CSDS=4 bash CEMU/femu-scripts/dual-b32-perf.sh host`。
+Guest 的 `guest` 对照单盘与四盘串行，`guest-group` 对照四盘串行与四盘分批提交、等齐 CQE。
+每盘 Prefill 1280 次 APPEND（每包 2.5 MiB KV）、Decode 640 次（每包 160 KiB KV）和 640 次 EXEC；
+包大小不含头。完整四盘与单盘使用同一组输入和同一份含 1280/320 行形状的标定。
 
 ## 单层 GPU KV 到前台聚合微测（同步）
 

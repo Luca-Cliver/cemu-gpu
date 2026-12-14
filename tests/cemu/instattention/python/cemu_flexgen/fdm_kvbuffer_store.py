@@ -3,6 +3,7 @@ import struct
 import json
 import os
 import time
+from contextlib import contextmanager
 from numbers import Integral
 from pathlib import Path
 from threading import RLock, get_native_id
@@ -249,7 +250,8 @@ class FDM_KVbuffer:
         batch, head = divmod(local, self.heads)
         return microbatch * self.microbatch_size + batch, layer, head
 
-    def _write_packet(self, operation, payload=b"", batch=0, layer=0,
+    @contextmanager
+    def _packet(self, operation, payload=b"", batch=0, layer=0,
                       head_first=0, head_count=0, token_first=0, token_count=0, phase="drain",
                       batch_count=0, decode_rows=()):
         if self._request_id >= 2**64 - 1:
@@ -273,7 +275,7 @@ class FDM_KVbuffer:
         started = time.perf_counter_ns() if self._packet_trace is not None else 0
         success = False
         try:
-            profile_client_call(self.profiler, phase + ".fdm_write", writer, *args)
+            yield writer, args
             success = True
         finally:
             if self._packet_trace is not None:
@@ -335,6 +337,13 @@ class FDM_KVbuffer:
                    (2 * self.heads * self.layout.head_dim * self.layout.dtype.itemsize))
 
     def append_batch(self, first_stream, token, keys, values, *, prepared=None, decode_rows=()):
+        with self.prepare_append(first_stream, token, keys, values, prepared=prepared,
+                                 decode_rows=decode_rows) as (writer, args):
+            phase = "prefill" if token == 0 else "decode"
+            profile_client_call(self.profiler, phase + ".fdm_write", writer, *args)
+
+    @contextmanager
+    def prepare_append(self, first_stream, token, keys, values, *, prepared=None, decode_rows=()):
         if prepared is None:
             keys, values = (np.ascontiguousarray(array, dtype=self.layout.dtype) for array in (keys, values))
         elif (not self._gpu_prefill_pack or (token != 0 and not decode_rows) or keys.dtype != self.layout.dtype or
@@ -396,8 +405,9 @@ class FDM_KVbuffer:
                             payload = self._packet_pool.pack(keys, values)
                         else:
                             payload = self._pack_payload(keys, values, phase, detailed)
-                self._write_packet(1, payload, batch, layer, head, head_count, token, len(keys),
-                                   phase, batch_count=batch_count, decode_rows=decode_rows)
+                with self._packet(1, payload, batch, layer, head, head_count, token, len(keys),
+                                  phase, batch_count=batch_count, decode_rows=decode_rows) as command:
+                    yield command
                 self._append_commands += 1
                 self._grouped_decode_packets += bool(decode_rows)
                 if prepared is not None and not decode_rows:
@@ -473,7 +483,8 @@ class FDM_KVbuffer:
             self.check_ready()
             if not self._sealed:
                 try:
-                    self._write_packet(2)
+                    with self._packet(2) as (writer, args):
+                        profile_client_call(self.profiler, "drain.fdm_write", writer, *args)
                     self._sealed = True
                 except BaseException as error:
                     self._failure = error

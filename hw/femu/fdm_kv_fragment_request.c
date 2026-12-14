@@ -8,7 +8,7 @@ bool fdm_kv_fragment_submit_locked(FDMKV_Binding_t *binding, NvmeRequest *reques
     const NvmeMemoryWriteCmd *wire = (const void *)&request->cmd;
     uint32_t bytes = le32_to_cpu(wire->wl);
     if (!binding->fragment_progress || !binding->slot_tasks ||
-        !binding->aggregate_fragment_fn || qatomic_read(&binding->aggregate_stop) ||
+        !binding->ops.consume || qatomic_read(&binding->aggregate_stop) ||
         binding->fragment_drain_request || qatomic_read(&binding->buffer->failed) ||
         binding->buffer->draining ||
         request->ns != binding->fdm_ns || le64_to_cpu(wire->sb) != binding->input_sb ||
@@ -74,7 +74,6 @@ void fdm_kv_bank_advance_locked(FDMKV_Binding_t *binding, uint32_t index)
         .operation = FDM_KV_OP_APPEND, .max_write_ready_ns = entry->ready_ns,
         .received_end = entry->bytes};
     activate_task(binding, index, entry, FDM_KV_OP_APPEND);
-    binding->consume_cursor = index;
 }
 
 static FDMKV_BankEntry *reserve_tail(FDMKV_Binding_t *binding, uint32_t bytes,

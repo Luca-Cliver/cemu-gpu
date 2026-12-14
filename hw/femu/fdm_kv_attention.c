@@ -353,7 +353,7 @@ bool fdm_kv_attention_read(void *opaque,
                 uint32_t copied = tokens * (kind == FDM_KV_CHANNEL_K ? element : row);
                 uint64_t key = page_key(attention, &coordinate, &location);
                 uint32_t staged = staged_page(buffer, key);
-                if (binding->deferred_fragment_fn && kind == FDM_KV_CHANNEL_K && staged &&
+                if (binding->ops.token_fallback && kind == FDM_KV_CHANNEL_K && staged &&
                     buffer->staged[staged].ready == FDM_KV_PAGE_FILLING) {
                     /* 已发布的整组走原路径。部分组按源页判断；复制期间持锁，
                      * 后台即使正在锁外转置，也不会回收源页或发布半段结果。 */

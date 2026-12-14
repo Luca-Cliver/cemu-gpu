@@ -1,0 +1,25 @@
+// Render with neato -n2 -Tsvg (or -Tpng -Gdpi=144).
+digraph kv {
+  graph [layout=neato, bgcolor="white", pad=0.22, splines=line, outputorder=edgesfirst];
+  node [shape=box, style="rounded,filled", fontname="Noto Sans CJK SC", fontsize=14, margin="0.16,0.10", penwidth=1.4, color="#5181a3", fillcolor="#f3f8fc"];
+  edge [color="#275b7b", penwidth=1.7, arrowsize=0.8];
+  title [pos="330,324!", shape=plaintext, style="", fontsize=21, label="单盘 CEMU  ｜  KV 写入与 Decode 执行"];
+  gpu [pos="0,264!", label="①  vLLM / GPU", width=3.25, fillcolor="#e0edf6"];
+  guest [pos="330,264!", label="②  Guest 软件栈", width=3.25, fillcolor="#e0edf6"];
+  csd [pos="660,264!", label="③  模拟 CSD", width=3.25, fillcolor="#d7ede8"];
+  app [pos="0,180!", label="每层生成 KV，准备主存写缓冲\nPrefill：GPU 整序，逐序列发\nDecode：本步各序列按层合包"];
+  write [pos="330,180!", label="APPEND：pwrite 或 io_uring\nFDMFS → bio / 块层 → NVMe"];
+  rx [pos="660,180!", label="解析片段命令 / PRP\nDMA 接收至 input buffer", color="#397f73", fillcolor="#eff8f5"];
+  state [pos="660,78!", label="前台聚合 → 发布可读 KV 前缀\nchannel-K 在后台整理", color="#397f73", fillcolor="#eff8f5"];
+  query [pos="0,-50!", label="Decode：准备 Q 和 value mean"];
+  execute [pos="330,-50!", label="写入 Q / mean，再提交 EXEC"];
+  worker [pos="660,-50!", label="EXEC worker 检查 Q / KV\n就绪后执行 SPARF Attention", color="#397f73", fillcolor="#eff8f5"];
+  result [pos="660,-145!", label="设备输出就绪", color="#397f73", fillcolor="#eff8f5"];
+  read [pos="330,-145!", label="Guest 读回输出，H2D"];
+  next [pos="0,-145!", label="GPU 输出投影，继续后续层"];
+  legend [pos="330,-216!", shape=plaintext, style="", fontsize=12, label="实线：数据或命令流向     绿色虚线：就绪依赖，不触发 EXEC     ｜     Prefill 的 dense attention 在 GPU 上完成"];
+  app:e -> write:w; write:e -> rx:w; rx:s -> state:n;
+  query:e -> execute:w; execute:e -> worker:w;
+  state:s -> worker:n [style=dashed, color="#397f73"];
+  worker:s -> result:n; result:w -> read:e; read:w -> next:e;
+}

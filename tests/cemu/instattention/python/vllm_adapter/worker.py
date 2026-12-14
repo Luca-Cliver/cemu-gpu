@@ -8,6 +8,7 @@ from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker
 
 from .session import Config, Session
+from .serial_heads import SerialHeadSession
 from .model_config import model_geometry
 from .profiling import batch_phase, timing_report
 from phase_profiler import PhaseProfiler, profile_scope
@@ -49,7 +50,8 @@ class Runtime:
         cfg = Config.load(os.environ["CEMU_VLLM_CONFIG"])
         if m.max_model_len > cfg.max_tokens or s.max_num_seqs > cfg.request_capacity:
             raise ValueError("vLLM model/batch limits exceed CEMU capacity")
-        self.session = Session(cfg, *model_geometry(m.hf_text_config))
+        session_type = SerialHeadSession if cfg.peers else Session
+        self.session = session_type(cfg, *model_geometry(m.hf_text_config))
         self.layer_ids = {}
         self.max_batch_tokens = s.max_num_batched_tokens
         self.max_requests = s.max_num_seqs
@@ -182,7 +184,7 @@ class CemuWorker(ProfiledWorker):
     def cemu_drain(self):
         session = runtime().session
         exec_count = session.device.decode_count if session.device is not None else 0
-        inner = session.device._device if session.device is not None else None
+        inner = session.device._device if session.device is not None and not session.config.peers else None
         program = inner.program_id if inner is not None else None
         with profile_scope(session.profiler, "terminal_drain.wall"):
             session.close()

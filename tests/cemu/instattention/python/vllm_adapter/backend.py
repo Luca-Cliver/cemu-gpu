@@ -15,7 +15,7 @@ from vllm.v1.attention.backend import (
 from .worker import runtime
 from .model_config import SUPPORTED_HEAD_SIZES
 from .profiling import batch_phase
-from .prefill_pack import PrefillPacketPacker
+from .prefill_pack import DualPrefillPacketPacker, PrefillPacketPacker
 from phase_profiler import profile_scope, profile_tensor_scope, stack_profiler, profile_request
 
 
@@ -184,7 +184,9 @@ class CemuAttentionImpl(AttentionImpl):
         if gpu_prefill and stage.gpu_packer is None:
             with profile_scope(profiler, "session.open_wall"):
                 r.session.open()
-            stage.gpu_packer = PrefillPacketPacker(r.max_requests + r.session.store.client_queue_depth)
+            slots = r.max_requests + r.session.store.client_queue_depth
+            count = r.session.config.csd_count
+            stage.gpu_packer = DualPrefillPacketPacker(slots, count) if count > 1 else PrefillPacketPacker(slots)
         with profile_scope(profiler, phase + ".staging_reuse_wait_wall"):
             stage.wait()
         packets = None
@@ -236,7 +238,10 @@ class CemuAttentionImpl(AttentionImpl):
                     for index, w in enumerate(work):
                         if packets is not None:
                             packet, host = packets[index]
-                            keys, values = host.transpose(0, 2, 1, 3)
+                            if isinstance(packet, tuple):
+                                keys, values = zip(*(part.transpose(0, 2, 1, 3) for part in host))
+                            else:
+                                keys, values = host.transpose(0, 2, 1, 3)
                             append(w, layer_id, keys, values, prepared=packet)
                         else:
                             sl = slice(w.offset, w.offset + w.count)

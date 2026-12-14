@@ -34,11 +34,11 @@ CXXFLAGS = -Wall -Wextra -O2 -march=native -std=c++11
 $(BUILD_DIR)/vadd.so: vadd.c
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ $<
 
-$(BUILD_DIR)/fdm_kv_aggregate.so: fdm_kv_aggregate.c cemu_def.h ../../../hw/femu/fdm_kv_aggregate.h ../../../hw/femu/fdm_kv_buffer_abi.h ../../../hw/femu/fdm_kv_layout.h ../../../hw/femu/fdm_kv_layout.c ../../../hw/femu/fdm_kv_fragment.c ../../../hw/femu/fdm_kv_fragment.h ../../../hw/femu/fdm_kv_fragment_aggregate.h | $(BUILD_DIR)
+$(BUILD_DIR)/fdm_kv_aggregate.so: fdm_kv_aggregate.c fdm_kv_channel.h cemu_def.h ../../../hw/femu/fdm_kv_aggregate.h ../../../hw/femu/fdm_kv_buffer_abi.h ../../../hw/femu/fdm_kv_layout.h ../../../hw/femu/fdm_kv_layout.c ../../../hw/femu/fdm_kv_fragment.c ../../../hw/femu/fdm_kv_fragment.h ../../../hw/femu/fdm_kv_fragment_aggregate.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -shared -fPIC -o $@ fdm_kv_aggregate.c ../../../hw/femu/fdm_kv_layout.c ../../../hw/femu/fdm_kv_fragment.c
 
 COPY_BENCH_LIBS := $(foreach threads,0 1 2 4,$(BUILD_DIR)/fdm_copy$(threads).so)
-COPY_BENCH_SRC := fdm_kv_aggregate.c fdm_kv_copy_bench.h cemu_def.h $(wildcard ../../../hw/femu/fdm_kv*.h) ../../../hw/femu/fdm_kv_layout.c ../../../hw/femu/fdm_kv_fragment.c
+COPY_BENCH_SRC := fdm_kv_aggregate.c fdm_kv_channel.h fdm_kv_copy_bench.h cemu_def.h $(wildcard ../../../hw/femu/fdm_kv*.h) ../../../hw/femu/fdm_kv_layout.c ../../../hw/femu/fdm_kv_fragment.c
 .PHONY: kv-refresh-probe
 kv-refresh-probe: $(BUILD_DIR)/fdm_refresh_probe.so
 

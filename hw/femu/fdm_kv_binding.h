@@ -36,30 +36,24 @@ typedef struct FDMKV_Binding {
     MemoryRangeSet *mrs;
     FDMKV_Buffer_t *buffer;
     Program *aggregate_program;
-    FDMKV_ServiceFunction aggregate_service_fn;
+    FDMKV_Operator ops;
     FDMKV_Writer_t *writer;
     FDMKV_SlotTask_t *slot_tasks;
     FDMKV_FragmentProgress *fragment_progress;
-    /* 队列、槽位交接及 pending 指针；不在此锁下做 DMA 或调用聚合算子。 */
     GMutex fragment_rx_lock;
-    FDMKV_FragmentFunction aggregate_fragment_fn;
     uint32_t fragment_completion_policy;
     NvmeRequest *fragment_drain_request;
     uint64_t drain_next_report_ns;
-    uint32_t consume_cursor;
     uint32_t bank_entries;
     uint64_t trace_command_sequence;
     QTAILQ_HEAD(, NvmeRequest) ingress_requests;
     uint32_t ingress_request_count;
     uint32_t ingress_command_capacity;
     GThread *aggregate_worker;
-    GThread *channel_worker;
-    FDMKV_ChannelQueue channel_queue;
-    FDMKV_DeferredFragment deferred_fragment_fn;
-    FDMKV_TransposePage transpose_page_fn;
-    GCond channel_wake;
-    bool channel_tails_queued;
-    uint64_t transposed_pages, channel_fallback_bytes;
+    GThread *background_worker;
+    GCond background_wake;
+    bool operator_flushed;
+    uint64_t background_steps, channel_fallback_bytes;
     GCond aggregate_wake;
     GList *waiting_attention;
     uint32_t attention_jobs; /* 已派发的 EXEC 引用，包括尚在等 Q 的 worker。 */

@@ -82,6 +82,24 @@ if [[ "$launch_profile" == b16-p1024-d16 ]]; then
     export CEMU_VLLM_FDM_DATA_BYTES=$((24 * 1024 * 1024 * 1024 + extra_input_bytes))
 fi
 export CEMU_VLLM_RUN_BATCH=$batch_size
+dual_perf=0
+csds=$(sed -n 's/^csds=//p' "$settings")
+csds=${csds:-1}
+case "$csds" in 1|2|4) ;; *) echo 'Invalid CSD count' >&2; exit 1 ;; esac
+for ((index=1; index<csds; index++)); do
+    mount_dir=/mnt/fdm$index
+    device=/dev/nvme${index}m2
+    mkdir -p "$mount_dir"
+    mountpoint -q "$mount_dir" || mount -t fdmfs "$device" "$mount_dir"
+    test "$(findmnt -n -o SOURCE "$mount_dir")" = "$device"
+    test "$(findmnt -n -o FSTYPE "$mount_dir")" = fdmfs
+    test -z "$(find "$mount_dir" -mindepth 1 -maxdepth 1 -print -quit)"
+done
+if [[ "$launch_profile" != smoke ]] && (( csds > 1 )); then
+    [[ "${CEMU_DUAL_B32_AB:-0}:$model:$batch_size:$prompt_length:$CEMU_FDM_IO_MODE:$CEMU_IO_BACKEND" == 1:OPT-13B:32:512:sync:ioctl ]] ||
+        { echo 'Use dual-b32-perf.sh guest or guest-group for sharded B32.' >&2; exit 1; }
+    dual_perf=1
+fi
 token_budget=$((batch_size * prompt_length))
 case "$model" in
     OPT-13B) run_prefix=vllm-b${batch_size}-p${prompt_length}-d16 ;;
@@ -202,6 +220,12 @@ if [[ "$launch_profile" == smoke ]]; then
     smoke_prefix=${run_prefix%-b8-p*-d16}
     smoke_run=$(mktemp -d "/root/cemu-logs/$smoke_prefix-smoke.XXXXXX")
     echo "Functional smoke directory: $smoke_run"
+    if (( csds > 1 )); then
+        export CEMU_FDM_IO_MODE=sync CEMU_IO_BACKEND=ioctl CEMU_KV_REUSE_VM=1
+        export CEMU_VLLM_KV_PACK=gpu_prefill CEMU_VLLM_DECODE_APPEND=layer
+        python -m vllm_adapter.dual_smoke "$smoke_run" "$CEMU_VLLM_MODEL_DIR" 2>&1 | tee "$smoke_run/driver.log"
+        exit 0
+    fi
     python -m vllm_adapter.llama_smoke "$smoke_run" "$ADAPTER" "$CEMU_VLLM_MODEL_DIR" \
         2>&1 | tee "$smoke_run/driver.log"
     exit 0
@@ -238,8 +262,10 @@ unset CEMU_PROFILE_INTERVALS CEMU_PWRITE_PACKET_TRACE
 if [[ -n ${1:-} ]]; then
     cp -- "$1" "$run/softmax.json"
 else
+    calibration_batches=("$batch_size")
+    if (( dual_perf )); then calibration_batches+=("$((batch_size / csds))"); fi
     python -u "$ADAPTER/experiments/bench_softmax_ratio.py" \
-        --config "$run/runtime.json" --device cuda:0 --batch-sizes "$batch_size" \
+        --config "$run/runtime.json" --device cuda:0 --batch-sizes "${calibration_batches[@]}" \
         --prompt-length "$prompt_length" --decode-steps 16 --compression-ratio 8 \
         --output "$run/softmax.json"
 fi
@@ -271,6 +297,10 @@ load_runtime(Config(**config)).softmax_ratios.require_sparf(batch, heads, prompt
 prompt, _ = prepare_prompt(model, batch, prompt_length, 16)
 (root / 'prompt.json').write_text(json.dumps(prompt.tolist()) + '\n')
 PY
+if (( dual_perf )); then
+    python -u -m vllm_adapter.dual_b32 "$run" "$CEMU_VLLM_MODEL_DIR"
+    exit 0
+fi
 record=()
 profile=basic
 if [[ "$trace" == 1 ]]; then
