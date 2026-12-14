@@ -49,7 +49,7 @@ exit "$5"
         capacity = "export CEMU_VLLM_FDM_META_BYTES=" + source.split(
             "export CEMU_VLLM_FDM_META_BYTES=", 1)[1].split("mkdir -p /root/models", 1)[0]
         configure = source.split('python - "$run" "$ADAPTER" "$prompt_length" <<\'PY\'\n', 1)[1].split("\nPY", 1)[0]
-        configure = configure[configure.index("config.update("):configure.index("load_runtime(Config(**config))")]
+        configure = configure[configure.index("batch = int(os.environ["):configure.index("load_runtime(Config(**config))")]
         for mode in ("sync", "async"):
             with self.subTest(mode=mode):
                 environment = {name: value for name, value in os.environ.items()
@@ -63,17 +63,20 @@ exit "$5"
                 self.assertEqual(data, 12 * 1024**3 + slot_bytes)
                 self.assertGreater(data - 2 * slot_bytes, 2713600 * 4096)
                 self.assertLess(meta + data + 256 * 1024**2, 16 * 1024**3)
-                for length in (256, 1024, 2048):
+                for batch, length in ((8, 256), (8, 1024), (8, 2048), (16, 1024), (32, 512)):
                     context = dict(config={}, root=Path("/run"), settings=dict(program="/attention.so"),
                                    Path=Path, prompt_length=length)
-                    with patch.dict(os.environ, CEMU_VLLM_FDM_META_BYTES=str(meta), CEMU_VLLM_FDM_DATA_BYTES=str(data)):
+                    with patch.dict(os.environ, CEMU_VLLM_RUN_BATCH=str(batch),
+                                    CEMU_VLLM_FDM_META_BYTES=str(meta), CEMU_VLLM_FDM_DATA_BYTES=str(data)):
                         exec(configure, dict(os=os), context)
+                    self.assertEqual(context["config"]["request_capacity"], batch)
+                    self.assertEqual(context["config"]["fixed_batch_size"], batch)
                     self.assertEqual((context["config"]["meta_bytes"], context["config"]["data_bytes"]), (meta, data))
                     self.assertEqual(context["config"]["max_tokens"], length + 17)
 
     def test_recorder_selection(self):
         script = Path(__file__).resolve().parents[4] / "femu-scripts/vllm-opt-guest-test.sh"
-        block = script.read_text().split("record=()", 1)[1].split('"${record[@]}" python', 1)[0]
+        block = script.read_text().split("record=()", 1)[1].split("\nkv_round_begin\n", 1)[0]
         for mode in ("sync", "async"):
             for trace in ("0", "1"):
                 with self.subTest(mode=mode, trace=trace):

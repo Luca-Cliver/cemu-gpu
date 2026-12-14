@@ -181,6 +181,9 @@ class NativeCsdPipelineTest(unittest.TestCase):
             self.call(1, 0x22, (1 | (2 << 16) | (1 << 24), 0, 0, 0, 0, 0), 3)
 
     def test_opt_prefill_decode_through_native_storage_and_attention(self):
+        self.check_opt_prefill_decode(expect_flash=True)
+
+    def check_opt_prefill_decode(self, *, expect_flash):
         import torch
         from cemu_flexgen.cemu_sparf_device import CemuSparfDevice
         from flexgen_adapter.sparf_attention import SparfGroupedAttentionBackend
@@ -189,7 +192,7 @@ class NativeCsdPipelineTest(unittest.TestCase):
         from test_opt_runtime import make_state
 
         with tempfile.TemporaryDirectory(prefix="native-opt-") as directory, ExitStack() as stack:
-            device, offsets = self.start_device(directory, stack)
+            device, offsets = self.start_device(directory, stack, read_diagnostics=not expect_flash)
             test = self
 
             class Transport:
@@ -243,15 +246,24 @@ class NativeCsdPipelineTest(unittest.TestCase):
             self.assertEqual(stats["accepted_stream0"], 130)
             self.assertEqual(stats["sealed"], 1)
             self.assertEqual(stats["failed"], 0)
-            self.assertGreater(stats["read_bytes"], 0)
+            if expect_flash:
+                self.assertGreater(stats["read_bytes"], 0)
+            else:
+                self.assertEqual(stats["read_bytes"], 0)
             self.assertGreater(stats["write_bytes"], 0)
 
             records = [json.loads(line) for line in self.timeline.read_text().splitlines()]
             completed = [record for record in records if record.get("event") == "complete"]
             self.assertEqual(len(completed), 6)
             for record in completed:
+                self.assertTrue(record["success"])
+                self.assertEqual(len(record["reads"]), 3)
                 for read in record["reads"]:
-                    self.assertNotIn("io", read)
+                    if expect_flash:
+                        self.assertNotIn("io", read)
+                    else:
+                        self.assertGreater(read["io"]["tail_bytes"], 0)
+                        self.assertEqual(read["io"]["submitted_bytes"], 0)
 
     def call(self, queue, opcode, fields, namespace, packet=None, rejected=False, **kwargs):
         if packet is not None:
@@ -278,7 +290,48 @@ class FdmCsdPipelineTest(unittest.TestCase):
     start_device = NativeCsdPipelineTest.start_device
     call = NativeCsdPipelineTest.call
     memory = NativeCsdPipelineTest.memory
-    test_opt_prefill_decode_through_fdm_storage_and_attention = NativeCsdPipelineTest.test_opt_prefill_decode_through_native_storage_and_attention
+    check_opt_prefill_decode = NativeCsdPipelineTest.check_opt_prefill_decode
+
+    def test_opt_prefill_decode_through_fdm_storage_and_attention(self):
+        self.check_opt_prefill_decode(expect_flash=False)
+
+    def test_fdm_attention_reads_evicted_pages(self):
+        with tempfile.TemporaryDirectory(prefix="fdm-eviction-") as directory, ExitStack() as stack:
+            _, offsets = self.start_device(directory, stack, read_diagnostics=True)
+            tokens, heads, window = 1024, 2, 16
+            store = stack.enter_context(self.make_store(
+                directory, 1, 1, heads, tokens, 1, np.float16, window_tokens=window))
+            layout = SparfKvCacheLayout(KvLayoutConfig(1, tokens, 1, heads, 128, np.float16))
+            generator = np.random.default_rng(442)
+            keys = (generator.normal(size=(tokens, heads, 128)) / math.sqrt(128)).astype(np.float16)
+            values = generator.normal(size=keys.shape).astype(np.float16)
+            for start in range(0, tokens, window):
+                store.append_batch(0, start, keys[start:start + window], values[start:start + window])
+            store.drain()
+            before = store.statistics()
+            self.assertEqual(before["accepted_stream0"], tokens)
+            self.assertGreater(before["write_bytes"], 0)
+            self.assertEqual(before["read_bytes"], 0)
+
+            query = generator.normal(size=(1, heads, 128)).astype(np.float16)
+            mean = values.mean(axis=0, dtype=np.float64).astype(np.float16)
+            self.memory(5, offsets[0], query.tobytes())
+            self.memory(5, offsets[4], mean.tobytes())
+            metadata = store.pack_workflow(layout, 0, tokens, heads, 16, tokens, 0,
+                approximate_runtime_ns=1000, exact_qk_runtime_ns=300000, pv_runtime_ns=1000)
+            self.call(1, 1, (SPARF_WORKFLOW_COMMAND & 0xffffffff, SPARF_WORKFLOW_COMMAND >> 32,
+                             0, 0, 0, 0), 3, metadata, command2=1 | (1 << 16), command4=len(metadata))
+            output = np.frombuffer(self.memory(2, offsets[9], query.nbytes), np.float16).reshape(query.shape)
+            expected = sparf_attention(query, keys[:, None], values[:, None], 16, tokens).output
+            np.testing.assert_allclose(output, expected, atol=3e-3, rtol=3e-3)
+            completed, = (record for record in map(json.loads, self.timeline.read_text().splitlines())
+                          if record.get("event") == "complete")
+            self.assertTrue(completed["success"])
+            reads = [read["io"] for read in completed["reads"]]
+            submitted = sum(read["submitted_bytes"] for read in reads)
+            self.assertGreater(submitted, 0)
+            self.assertGreater(sum(read["tail_bytes"] for read in reads), 0)
+            self.assertEqual(store.statistics()["read_bytes"], submitted)
 
     def test_fdm_read_write_execute_trace_boundaries(self):
         with tempfile.TemporaryDirectory(prefix="fdm-execute-trace-") as directory:
@@ -392,7 +445,8 @@ class FdmCsdPipelineTest(unittest.TestCase):
             self.assertTrue(all(read["io"]["tail_bytes"] > 0 and read["io"]["pages"] == 0
                                 for read in completed[-1]["reads"]))
 
-    def make_store(self, directory, batches, layers, heads, max_tokens, microbatch_size, dtype, head_dim=128):
+    def make_store(self, directory, batches, layers, heads, max_tokens, microbatch_size, dtype,
+                   head_dim=128, *, window_tokens=None):
         from test_fdm_kv_binding import store_module
 
         aggregate = Path(directory) / "aggregate.so"
@@ -430,6 +484,11 @@ class FdmCsdPipelineTest(unittest.TestCase):
                 self.active = True
 
             def bind_fdm_kv_buffer(self, wire, *, write_bytes, max_inflight):
+                if window_tokens is not None:
+                    window_offset = module.BIND_DESCRIPTOR.size + struct.calcsize("<4I")
+                    wire = bytearray(wire)
+                    test.assertEqual(struct.unpack_from("<Q", wire, window_offset)[0], max_tokens)
+                    struct.pack_into("<Q", wire, window_offset, window_tokens)
                 test.call(0, 0x21, (2 | (self.rsid << 16), len(wire), 2, 0, 0, 0), 3, wire)
 
             def write_range(self, index, payload, offset):
